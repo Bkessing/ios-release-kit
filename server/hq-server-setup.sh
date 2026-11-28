@@ -32,7 +32,7 @@ apt-get update -qq
 apt-get install -y -qq git jq curl wget ca-certificates gnupg unzip zip rsync sqlite3 \
   build-essential pkg-config python3 python3-pip python3-venv ffmpeg imagemagick \
   libcurl4-openssl-dev libxml2-dev libncurses-dev libsqlite3-dev binutils libedit-dev \
-  tzdata unattended-upgrades fail2ban ufw >/dev/null || echo "WARN: some packages failed"
+  tzdata unattended-upgrades fail2ban ufw docker.io postgresql-client >/dev/null || echo "WARN: some packages failed"
 
 step "Node 22"
 if ! command -v node >/dev/null; then
@@ -105,6 +105,7 @@ for entry in $REPOS; do
     if [ -f "$D/.runner" ]; then echo "already registered"; continue; fi
     if [ -z "$TOKEN" ]; then echo "no $TOKVAR given; skipped"; FAILED="$FAILED $REPO"; continue; fi
     id "$U" >/dev/null 2>&1 || useradd -m -s /bin/bash "$U"
+    usermod -aG docker "$U"   # jobs with services: (e.g. a Postgres test DB) need Docker
     H="/home/$U"
     sudo -u "$U" mkdir -p "$D" "$H/.npm-global" "$H/toolcache"
     tar xzf "$TGZ" -C "$D" && chown -R "$U:$U" "$D"
