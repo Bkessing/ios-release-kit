@@ -7,6 +7,7 @@
 set -uo pipefail
 HQ_TARGET="${HQ_TARGET:-6}"; LABEL="linux-selfhosted"
 have=$(ls -d /home/hqr*/runner 2>/dev/null | while read -r d; do grep -q '"gitHubUrl": *"https://github.com/Bkessing/hq"' "$d/.runner" 2>/dev/null && echo x; done | wc -l)
+[ "$have" -gt 0 ] || have=3   # setup made 3; guard if the .runner format differs
 need=$((HQ_TARGET - have)); echo "hq runners now: $have, target: $HQ_TARGET"
 [ "$need" -gt 0 ] || { echo "nothing to add"; exit 0; }
 printf "hq runner token: "; read -rs TOKEN < /dev/tty; echo
