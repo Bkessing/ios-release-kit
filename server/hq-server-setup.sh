@@ -87,13 +87,13 @@ TGZ="/tmp/actions-runner-${VER}.tgz"
 echo "runner $VER"
 
 # After each job: clear the job's temp and kill anything it left running.
-cat > /usr/local/bin/hq-job-cleanup <<'EOF'
+cat > /usr/local/bin/hq-job-cleanup.sh <<'EOF'
 #!/bin/bash
 rm -rf "${RUNNER_TEMP:?}"/* 2>/dev/null
 pkill -u "$(id -un)" -f '(^|/)claude( |$)' 2>/dev/null
 exit 0
 EOF
-chmod 755 /usr/local/bin/hq-job-cleanup
+chmod 755 /usr/local/bin/hq-job-cleanup.sh
 
 n=0; FAILED=""
 for entry in $REPOS; do
@@ -114,7 +114,7 @@ NPM_CONFIG_PREFIX=$H/.npm-global
 AGENT_TOOLSDIRECTORY=$H/toolcache
 RUNNER_TOOL_CACHE=$H/toolcache
 PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers
-ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/bin/hq-job-cleanup
+ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/bin/hq-job-cleanup.sh
 EOF
     chown "$U:$U" "$D/.env"
     if sudo -u "$U" bash -c "cd '$D' && ./config.sh --unattended --replace --url 'https://github.com/Bkessing/$REPO' \
