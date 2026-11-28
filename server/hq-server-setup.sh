@@ -89,8 +89,10 @@ echo "runner $VER"
 # After each job: clear the job's temp and kill anything it left running.
 cat > /usr/local/bin/hq-job-cleanup.sh <<'EOF'
 #!/bin/bash
-rm -rf "${RUNNER_TEMP:?}"/* 2>/dev/null
-pkill -u "$(id -un)" -f '(^|/)claude( |$)' 2>/dev/null
+# The runner runs this with bash -e: every line must succeed even when there
+# is nothing to clean (pkill exits 1 when no process matches).
+rm -rf "${RUNNER_TEMP:?}"/* 2>/dev/null || true
+pkill -u "$(id -un)" -f '(^|/)claude( |$)' 2>/dev/null || true
 exit 0
 EOF
 chmod 755 /usr/local/bin/hq-job-cleanup.sh
