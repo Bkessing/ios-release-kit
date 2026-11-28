@@ -384,6 +384,11 @@ platform :ios do
     # before building or you build whatever stale file happens to be on disk.
     sh("cd .. && xcodegen generate") if irk("USES_XCODEGEN", required: false).to_s == "true"
     preflight_profile_match!
+    # Every upload makes sure the internal group exists and holds the contact
+    # BEFORE building. Without it a new app's first build lands VALID with no
+    # testers and reaches nobody (Haunt Tycoon 08-16, Clean Sweep 11-28). It is
+    # idempotent, and it fails loudly if IRK_CONTACT_* is not set.
+    ensure_internal_group
     build_number = timestamp_build
     gym(
       project: project,
