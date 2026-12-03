@@ -232,6 +232,58 @@ def asc_http(method, path, body = nil)
   end
 end
 
+# Make sure the app has an internal TestFlight group with access to all builds
+# and `email` in it. Raw ASC calls only (asc_http): fastlane's own helpers for
+# this drifted under us twice. On fastlane 2.236+ create_beta_group no longer
+# takes app:, its app_id: form sent publicLinkLimitEnabled (rejected for
+# internal groups), Spaceship::ConnectAPI.create_beta_tester does not exist,
+# and BetaGroup#get_beta_testers does not exist either (hq #497, kit #5).
+# Idempotent: it reads first and writes only what is missing. A fresh app
+# record has NO groups, and pilot does not make one, so a first build with no
+# group reaches nobody (Haunt Tycoon 08-16, Clean Sweep 11-28).
+# betaTester records are app-scoped: create the tester WITH the group
+# relationship in one POST (linking another app's record 409s).
+def ensure_internal_group!(email, first: nil, last: nil)
+  UI.user_error!("Set IRK_CONTACT_EMAIL (or TESTER_EMAIL) for the internal TestFlight tester") if email.to_s.strip.empty?
+  app = asc_http(:get, "/v1/apps?filter[bundleId]=#{app_id}&limit=1")["data"].first
+  UI.user_error!("No app record for #{app_id}. Create it in ASC first (create_app prints the steps)") if app.nil?
+
+  internal = asc_http(:get, "/v1/apps/#{app['id']}/betaGroups?limit=200")["data"]
+               .select { |g| g.dig("attributes", "isInternalGroup") }
+  group = internal.find { |g| g.dig("attributes", "hasAccessToAllBuilds") } || internal.first
+  if group.nil?
+    group = asc_http(:post, "/v1/betaGroups", {
+      "data" => {
+        "type" => "betaGroups",
+        "attributes" => { "name" => "Internal Testers", "isInternalGroup" => true, "hasAccessToAllBuilds" => true },
+        "relationships" => { "app" => { "data" => { "type" => "apps", "id" => app["id"] } } }
+      }
+    })["data"]
+    UI.success("Created internal group 'Internal Testers' (all builds)")
+  else
+    UI.message("Internal group exists: #{group.dig('attributes', 'name')}")
+  end
+  unless group.dig("attributes", "hasAccessToAllBuilds")
+    UI.important("Internal group '#{group.dig('attributes', 'name')}' does not get every build; " \
+                 "add this build to it in TestFlight or the tester will not see it")
+  end
+
+  testers = asc_http(:get, "/v1/betaGroups/#{group['id']}/betaTesters?limit=200")["data"]
+  if testers.any? { |t| t.dig("attributes", "email").to_s.casecmp?(email.to_s.strip) }
+    UI.message("#{email} already in the group")
+  else
+    asc_http(:post, "/v1/betaTesters", {
+      "data" => {
+        "type" => "betaTesters",
+        "attributes" => { "email" => email.to_s.strip, "firstName" => first.to_s, "lastName" => last.to_s },
+        "relationships" => { "betaGroups" => { "data" => [{ "type" => "betaGroups", "id" => group["id"] }] } }
+      }
+    })
+    UI.success("Added #{email} to #{group.dig('attributes', 'name')}")
+  end
+  group
+end
+
 # Apple began requiring `socialMedia` and `socialMediaAgeRestricted` on the age
 # rating declaration in late Oct 2026. Until they are set, submission fails
 # with "not in valid state", reported against the version. Idempotent: patches
@@ -331,36 +383,10 @@ platform :ios do
   #   - betaTester records are APP-scoped. The contact's tester record from
   #     another app cannot be linked into this app's group (409 STATE_ERROR).
   #   - The path that works is creating the tester WITH the group
-  #     relationship in one call, which create_beta_tester does.
+  #     relationship in one call (ensure_internal_group! does).
   # Idempotent: safe to run on every app, before or after the first upload.
   lane :ensure_internal_group do
-    connect!
-    app = Spaceship::ConnectAPI::App.find(app_id)
-    UI.user_error!("No app record for #{app_id} — create it in ASC first (create_app prints the steps)") unless app
-
-    group = Spaceship::ConnectAPI.get_beta_groups(filter: { app: app.id })
-                                 .find(&:is_internal_group)
-    if group.nil?
-      group = Spaceship::ConnectAPI.create_beta_group(
-        app: app, group_name: "Internal Testers",
-        is_internal_group: true, has_access_to_all_builds: true
-      )
-      UI.success("Created internal group 'Internal Testers' (all builds)")
-    else
-      UI.message("Internal group exists: #{group.name}")
-    end
-
-    email = irk("CONTACT_EMAIL")
-    existing = Spaceship::ConnectAPI.get_beta_testers(filter: { betaGroups: group.id, email: email })
-    if existing.any?
-      UI.message("#{email} already in the group")
-    else
-      Spaceship::ConnectAPI.create_beta_tester(
-        beta_group_ids: [group.id], email: email,
-        first_name: irk("CONTACT_FIRST"), last_name: irk("CONTACT_LAST")
-      )
-      UI.success("Added #{email} to Internal Testers")
-    end
+    ensure_internal_group!(irk("CONTACT_EMAIL"), first: irk("CONTACT_FIRST"), last: irk("CONTACT_LAST"))
   end
 
   desc "Create the Apple Distribution certificate if the account has none."
@@ -1913,42 +1939,7 @@ platform :ios do
 
   desc "Create the internal TestFlight group and add a tester. TESTER_EMAIL= overrides IRK_CONTACT_EMAIL"
   lane :setup_internal do
-    require "net/http"
-    require "json"
-    connect!
-    token = Spaceship::ConnectAPI.token
-    app = Spaceship::ConnectAPI::App.find(app_id)
-    email = ENV["TESTER_EMAIL"] || contact_email
-    UI.user_error!("Set TESTER_EMAIL or IRK_CONTACT_EMAIL") if email.to_s.empty?
-
-    internal = app.get_beta_groups.find(&:is_internal_group)
-    if internal.nil?
-      # fastlane's create_beta_group always sends publicLinkLimit, which internal
-      # groups reject outright, so POST a clean body ourselves.
-      uri = URI("https://api.appstoreconnect.apple.com/v1/betaGroups")
-      body = { data: { type: "betaGroups",
-        attributes: { name: "Internal Testers", isInternalGroup: true, hasAccessToAllBuilds: true },
-        relationships: { app: { data: { id: app.id, type: "apps" } } } } }
-      req = Net::HTTP::Post.new(uri)
-      req["Authorization"] = "Bearer #{token.text}"
-      req["Content-Type"] = "application/json"
-      req.body = body.to_json
-      res = Net::HTTP.start(uri.host, 443, use_ssl: true) { |h| h.request(req) }
-      UI.user_error!("Group create failed: #{res.code} #{res.body}") unless res.code.to_i.between?(200, 299)
-      internal = Spaceship::ConnectAPI::App.find(app_id).get_beta_groups.find(&:is_internal_group)
-      UI.success("Created internal group 'Internal Testers'")
-    end
-
-    tester = (internal.get_beta_testers.find { |t| t.email&.casecmp?(email) } rescue nil)
-    if tester
-      UI.success("#{email} is already an internal tester.")
-    else
-      Spaceship::ConnectAPI.post_beta_tester_assignment(
-        beta_group_ids: [internal.id],
-        attributes: { email: email, firstName: contact_first.to_s, lastName: contact_last.to_s }
-      )
-      UI.success("Added #{email} as an internal tester.")
-    end
+    ensure_internal_group!(ENV["TESTER_EMAIL"] || contact_email, first: contact_first, last: contact_last)
   end
 
   desc "Processing and TestFlight state of recent builds."
