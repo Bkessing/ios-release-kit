@@ -241,7 +241,10 @@ def iap_offer_products
   pid = ENV["PRODUCT_ID"].to_s.strip
   path = "/v1/apps/#{app.id}/inAppPurchasesV2?limit=200"
   path += "&filter[productId]=#{pid}" unless pid.empty?
-  asc_http(:get, path)["data"]
+  data = asc_http(:get, path)["data"]
+  # Never trust Apple to have applied the filter: keep the exact productId.
+  data = data.select { |i| i.dig("attributes", "productId") == pid } unless pid.empty?
+  data
 end
 
 # Territories where this purchase is on sale.
