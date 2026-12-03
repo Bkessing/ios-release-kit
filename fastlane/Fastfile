@@ -232,6 +232,56 @@ def asc_http(method, path, body = nil)
   end
 end
 
+# One-time purchases for the offer-code lanes: every in-app purchase of the
+# app, or the one whose productId is PRODUCT_ID.
+def iap_offer_products
+  connect!
+  app = Spaceship::ConnectAPI::App.find(app_id)
+  UI.user_error!("App #{app_id} not found") if app.nil?
+  pid = ENV["PRODUCT_ID"].to_s.strip
+  path = "/v1/apps/#{app.id}/inAppPurchasesV2?limit=200"
+  path += "&filter[productId]=#{pid}" unless pid.empty?
+  data = asc_http(:get, path)["data"]
+  # Never trust Apple to have applied the filter: keep the exact productId.
+  data = data.select { |i| i.dig("attributes", "productId") == pid } unless pid.empty?
+  data
+end
+
+# Territories where this purchase is on sale.
+def iap_offer_territories(iap_id)
+  avail = asc_http(:get, "/v2/inAppPurchases/#{iap_id}/inAppPurchaseAvailability")["data"]
+  UI.user_error!("No availability set for this purchase") if avail.nil?
+  out = []
+  page = "/v1/inAppPurchaseAvailabilities/#{avail['id']}/availableTerritories?limit=200"
+  while page
+    body = asc_http(:get, page.sub("https://api.appstoreconnect.apple.com", ""))
+    out += body["data"].map { |t| t["id"] }
+    page = body.dig("links", "next")
+  end
+  out
+end
+
+# { territory => price point id } for the zero-price point of a purchase.
+# Asked a territory at a time in groups so the answer carries the territory
+# relationship we key on.
+def iap_free_price_points(iap_id, territories)
+  free = {}
+  territories.each_slice(25) do |group|
+    page = "/v2/inAppPurchases/#{iap_id}/pricePoints?filter[territory]=#{group.join(',')}" \
+           "&include=territory&limit=8000"
+    while page
+      body = asc_http(:get, page.sub("https://api.appstoreconnect.apple.com", ""))
+      body["data"].each do |p|
+        next unless p.dig("attributes", "customerPrice").to_s.strip.to_f.zero?
+        t = p.dig("relationships", "territory", "data", "id")
+        free[t] ||= p["id"] if t
+      end
+      page = body.dig("links", "next")
+    end
+  end
+  free
+end
+
 # Apple began requiring `socialMedia` and `socialMediaAgeRestricted` on the age
 # rating declaration in late Oct 2026. Until they are set, submission fails
 # with "not in valid state", reported against the version. Idempotent: patches
@@ -857,6 +907,171 @@ platform :ios do
       UI.important("Batch created but the values endpoint returned nothing yet.")
       UI.important("Apple generates them asynchronously; re-fetch in a minute:")
       UI.important("  /v1/subscriptionOfferCodeOneTimeUseCodes/#{batch['id']}/values")
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # One-time purchase offer codes (hq #652)
+  #
+  # Promo codes for in-app purchases ended on 2026-03-26. Offer codes replaced
+  # them and cover consumables and non-consumables, free or discounted. The
+  # endpoints are the subscription lanes' twins, checked against Apple's
+  # OpenAPI spec 4.6.1 on 2026-12-03:
+  #   GET  /v2/inAppPurchases/{id}/offerCodes
+  #   POST /v1/inAppPurchaseOfferCodes             (name, customerEligibilities, prices)
+  #   GET  /v1/inAppPurchaseOfferCodes/{id}/oneTimeUseCodes
+  #   POST /v1/inAppPurchaseOfferCodeOneTimeUseCodes (numberOfCodes, expirationDate, environment)
+  #   GET  /v1/inAppPurchaseOfferCodeOneTimeUseCodes/{id}/values (text/csv)
+  # Apple only lets you make codes once the app is Ready for Distribution and
+  # the purchase is Approved. Codes can take hours to days to start working,
+  # so redeem one yourself before any code goes to a person.
+  # ---------------------------------------------------------------------------
+
+  desc "List one-time purchase offer codes and their batches. PRODUCT_ID= to narrow to one product."
+  lane :iap_offer_codes do
+    require "date"
+    today = Date.today
+    iap_offer_products.each do |i|
+      pid = i.dig("attributes", "productId")
+      state = i.dig("attributes", "state")
+      offers = asc_http(:get, "/v2/inAppPurchases/#{i['id']}/offerCodes?limit=50")["data"]
+      UI.message("#{pid} (#{state}): #{offers.count} offer(s)")
+      offers.each do |oc|
+        a = oc["attributes"]
+        UI.message("  offer '#{a['name']}' active=#{a['active']} eligible=#{(a['customerEligibilities'] || []).join(',')} " \
+                   "production=#{a['productionCodeCount']} sandbox=#{a['sandboxCodeCount']}")
+        UI.message("  OFFER_CODE_ID=#{oc['id']}")
+        asc_http(:get, "/v1/inAppPurchaseOfferCodes/#{oc['id']}/oneTimeUseCodes?limit=50")["data"].each do |b|
+          ba = b["attributes"]
+          exp = (Date.parse(ba["expirationDate"]) rescue nil)
+          days = exp ? (exp - today).to_i : nil
+          note = if !ba["active"] then "INACTIVE"
+                 elsif days.nil? then ""
+                 elsif days <= 0 then "EXPIRED"
+                 elsif days <= 21 then "EXPIRES IN #{days}d"
+                 else "#{days}d left"
+                 end
+          line = "    batch #{b['id']}  #{ba['numberOfCodes']} codes  #{ba['environment']}  expires #{ba['expirationDate']}  #{note}"
+          days && days <= 21 && ba["active"] ? UI.important(line) : UI.message(line)
+        end
+      end
+    end
+  end
+
+  desc "Create a FREE offer for a one-time purchase. PRODUCT_ID= NAME= [TERRITORIES=USA,GBR] [DRY=1]"
+  # Free for every customer type (never bought, bought before, lapsed), in
+  # every territory the product is sold in unless TERRITORIES= narrows it.
+  # "Free" is the product's own price point whose customerPrice is 0 in each
+  # territory. If Apple has no zero point for a territory the lane stops and
+  # names it rather than guessing a price: a discounted offer is a pricing
+  # change and stays Brandon's (AUTONOMY Tier 2).
+  # Fallback if the API refuses: App Store Connect > the purchase > Offer
+  # Codes > Create Offer (free, all customers), then new_iap_offer_codes.
+  lane :new_iap_offer do
+    product_id = ENV["PRODUCT_ID"] or UI.user_error!("Set PRODUCT_ID= (the purchase's product id)")
+    name = ENV["NAME"] or UI.user_error!("Set NAME= (a reference name, e.g. creators-2026-12)")
+    dry = ENV["DRY"] == "1"
+    iap = iap_offer_products.first or UI.user_error!("No in-app purchase with product id #{product_id}")
+    iap_id = iap["id"]
+    state = iap.dig("attributes", "state")
+    UI.important("#{product_id} is #{state}; Apple makes codes only for APPROVED purchases") unless state == "APPROVED"
+
+    existing = asc_http(:get, "/v2/inAppPurchases/#{iap_id}/offerCodes?limit=50")["data"]
+    same = existing.find { |oc| oc.dig("attributes", "name") == name }
+    if same
+      UI.success("Offer '#{name}' already exists: OFFER_CODE_ID=#{same['id']}")
+      next
+    end
+
+    territories = if ENV["TERRITORIES"].to_s.strip.empty?
+                    iap_offer_territories(iap_id)
+                  else
+                    ENV["TERRITORIES"].split(",").map(&:strip).reject(&:empty?)
+                  end
+    UI.user_error!("#{product_id} has no available territories") if territories.empty?
+
+    free = iap_free_price_points(iap_id, territories)
+    missing = territories - free.keys
+    unless missing.empty?
+      UI.user_error!("No free (0) price point for #{product_id} in: #{missing.join(', ')}. " \
+                     "Narrow with TERRITORIES= or make the offer in App Store Connect.")
+    end
+
+    included = territories.each_with_index.map do |t, n|
+      { "type" => "inAppPurchaseOfferPrices", "id" => "${price#{n}}",
+        "relationships" => {
+          "territory" => { "data" => { "type" => "territories", "id" => t } },
+          "pricePoint" => { "data" => { "type" => "inAppPurchasePricePoints", "id" => free[t] } } } }
+    end
+    body = {
+      "data" => { "type" => "inAppPurchaseOfferCodes",
+                  "attributes" => { "name" => name,
+                                    "customerEligibilities" => %w[NON_SPENDER ACTIVE_SPENDER CHURNED_SPENDER] },
+                  "relationships" => {
+                    "inAppPurchase" => { "data" => { "type" => "inAppPurchases", "id" => iap_id } },
+                    "prices" => { "data" => included.map { |p| { "type" => p["type"], "id" => p["id"] } } } } },
+      "included" => included
+    }
+    if dry
+      UI.message("DRY: would create free offer '#{name}' on #{product_id} in #{territories.count} territories")
+      next
+    end
+    oc = asc_http(:post, "/v1/inAppPurchaseOfferCodes", body)["data"]
+    UI.success("Created free offer '#{name}' on #{product_id}: OFFER_CODE_ID=#{oc['id']}")
+  end
+
+  desc "Mint a one-time-use code batch for a one-time purchase offer. OFFER_CODE_ID= EXPIRES=YYYY-MM-DD [COUNT=500] [ENVIRONMENT=PRODUCTION|SANDBOX] [OUT=path]"
+  # Same limits as the subscription lane: 500 is Apple's minimum, expiry must
+  # be in the future and at most six months out. The codes are the
+  # deliverable and they are worth money: written outside any repo by default
+  # and never printed. Hand the file to hq `scripts/unlock_codes.py import`.
+  # BATCH_ID= re-fetches the values of a batch already made (Apple can make
+  # them asynchronously) instead of creating another.
+  lane :new_iap_offer_codes do
+    require "date"
+    expires = ENV["EXPIRES"]
+    env = (ENV["ENVIRONMENT"] || "PRODUCTION").upcase
+    UI.user_error!("ENVIRONMENT must be PRODUCTION or SANDBOX") unless %w[PRODUCTION SANDBOX].include?(env)
+    batch_id = ENV["BATCH_ID"]
+
+    if !batch_id.to_s.empty?
+      # Re-fetch: take environment and expiry from Apple, never from what the
+      # operator remembers, so a SANDBOX batch can't be imported as PRODUCTION.
+      ba = asc_http(:get, "/v1/inAppPurchaseOfferCodeOneTimeUseCodes/#{batch_id}")["data"]["attributes"]
+      env = ba["environment"] || env
+      expires = ba["expirationDate"]
+    else
+      offer_id = ENV["OFFER_CODE_ID"] or UI.user_error!("Set OFFER_CODE_ID= (run `iap_offer_codes` to find it)")
+      UI.user_error!("Set EXPIRES=YYYY-MM-DD") if expires.to_s.empty?
+      count = (ENV["COUNT"] || "500").to_i
+      UI.user_error!("Apple's minimum batch is 500") if count < 500
+      UI.user_error!("Apple's maximum batch is 25000") if count > 25_000
+      exp = Date.parse(expires)
+      UI.user_error!("EXPIRES must be in the future") if exp <= Date.today
+      UI.user_error!("Apple caps expiration at six months out") if exp > (Date.today >> 6)
+
+      batch = asc_http(:post, "/v1/inAppPurchaseOfferCodeOneTimeUseCodes", {
+        "data" => { "type" => "inAppPurchaseOfferCodeOneTimeUseCodes",
+                    "attributes" => { "numberOfCodes" => count, "expirationDate" => expires,
+                                      "environment" => env },
+                    "relationships" => { "offerCode" => { "data" => {
+                      "type" => "inAppPurchaseOfferCodes", "id" => offer_id } } } }
+      })["data"]
+      batch_id = batch["id"]
+      UI.success("created batch #{batch_id}: #{count} #{env} codes, expires #{expires}")
+    end
+
+    out = ENV["OUT"] || File.expand_path("~/Downloads/iap-offer-codes-#{batch_id}.csv")
+    csv = asc_http(:get, "/v1/inAppPurchaseOfferCodeOneTimeUseCodes/#{batch_id}/values")
+    if csv.is_a?(String) && !csv.strip.empty?
+      File.open(out, "w", 0o600) { |f| f.write(csv) }
+      File.chmod(0o600, out)
+      UI.success("wrote #{csv.lines.count} lines (header included, if Apple sends one) to #{out}; codes not printed")
+      UI.message("next: python3 scripts/unlock_codes.py import --app <app> --batch #{batch_id} " \
+                 "--expires #{expires} --env #{env} #{out}")
+    else
+      UI.important("Batch #{batch_id} exists but its values are not ready yet.")
+      UI.important("Re-run in a minute with BATCH_ID=#{batch_id} (and the same OUT=).")
     end
   end
 
