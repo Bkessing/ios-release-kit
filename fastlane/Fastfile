@@ -1031,7 +1031,13 @@ platform :ios do
     UI.user_error!("ENVIRONMENT must be PRODUCTION or SANDBOX") unless %w[PRODUCTION SANDBOX].include?(env)
     batch_id = ENV["BATCH_ID"]
 
-    if batch_id.to_s.empty?
+    if !batch_id.to_s.empty?
+      # Re-fetch: take environment and expiry from Apple, never from what the
+      # operator remembers, so a SANDBOX batch can't be imported as PRODUCTION.
+      ba = asc_http(:get, "/v1/inAppPurchaseOfferCodeOneTimeUseCodes/#{batch_id}")["data"]["attributes"]
+      env = ba["environment"] || env
+      expires = ba["expirationDate"]
+    else
       offer_id = ENV["OFFER_CODE_ID"] or UI.user_error!("Set OFFER_CODE_ID= (run `iap_offer_codes` to find it)")
       UI.user_error!("Set EXPIRES=YYYY-MM-DD") if expires.to_s.empty?
       count = (ENV["COUNT"] || "500").to_i
@@ -1055,14 +1061,14 @@ platform :ios do
     out = ENV["OUT"] || File.expand_path("~/Downloads/iap-offer-codes-#{batch_id}.csv")
     csv = asc_http(:get, "/v1/inAppPurchaseOfferCodeOneTimeUseCodes/#{batch_id}/values")
     if csv.is_a?(String) && !csv.strip.empty?
-      File.write(out, csv)
+      File.open(out, "w", 0o600) { |f| f.write(csv) }
       File.chmod(0o600, out)
-      UI.success("wrote #{csv.lines.count - 1} codes to #{out} (not printed)")
+      UI.success("wrote #{csv.lines.count} lines (header included, if Apple sends one) to #{out}; codes not printed")
       UI.message("next: python3 scripts/unlock_codes.py import --app <app> --batch #{batch_id} " \
-                 "--expires #{expires || '<YYYY-MM-DD>'} --env #{env} #{out}")
+                 "--expires #{expires} --env #{env} #{out}")
     else
       UI.important("Batch #{batch_id} exists but its values are not ready yet.")
-      UI.important("Re-run in a minute with BATCH_ID=#{batch_id} (and the same OUT=, EXPIRES=).")
+      UI.important("Re-run in a minute with BATCH_ID=#{batch_id} (and the same OUT=).")
     end
   end
 
