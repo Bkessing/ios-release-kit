@@ -170,6 +170,17 @@ surfacing later as a confusing Apple error.
 | `build_status` | processing and TestFlight state of recent uploads |
 | `asc_check` | pre-submission guard: version state, screenshots, 3.1.2 metadata |
 
+**Offer codes for one-time purchases**
+
+| Lane | Does |
+|---|---|
+| `iap_offer_codes` | list each purchase's offers and code batches, with days left. `PRODUCT_ID=` narrows |
+| `new_iap_offer` | create a free offer for one purchase (`PRODUCT_ID=`, `NAME=`), all customers, every territory it sells in. `DRY=1` previews |
+| `new_iap_offer_codes` | mint a batch of 500+ one-time codes (`OFFER_CODE_ID=`, `EXPIRES=`, `ENVIRONMENT=SANDBOX` to rehearse) and write them to a file, never printed |
+
+Codes exist only once the app is live and the purchase is approved, and Apple
+can take hours to days before a new code redeems. Redeem one yourself first.
+
 **Customer reviews**
 
 | Lane | Does |
