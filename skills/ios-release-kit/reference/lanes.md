@@ -27,7 +27,8 @@ surfacing later as a confusing Apple error.
 |---|---|---|
 | `create_app` | — | Registers the bundle id. Cannot create the app record itself: Apple has no API for it. Reports which half is done. |
 | `signing_cert` | — | Creates the Apple Distribution certificate if the account has none. |
-| `setup_internal` | `TESTER_EMAIL=` | Creates the internal TestFlight group and adds a tester. Defaults to `IRK_CONTACT_EMAIL`. |
+| `setup_internal` | `TESTER_EMAIL=` | Creates the internal TestFlight group and adds a tester. Defaults to `IRK_CONTACT_EMAIL`. Idempotent. |
+| `ensure_internal_group` | — | Same job for `IRK_CONTACT_EMAIL` (required). Raw ASC calls; offline test: `ruby test/ensure_internal_group_test.rb` (Ruby 3+). |
 
 ## Build and distribute
 
