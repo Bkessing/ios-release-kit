@@ -116,4 +116,12 @@ build attached. A name and subtitle sharing a word is a warning. With `DRY=1`
 | `APPSTORE_DOCTOR_PROJECT` | The app folder the gate reads for the privacy manifest against the events the code sends. Default: the folder above `fastlane/`. `none` leaves that line out |
 | `SKIP_DOCTOR=1` | Skip the gate. For a doctor bug blocking a good submit only; report that it was skipped |
 
-With neither set, `appstore-doctor` must be on PATH or the lane refuses to submit.
+With neither set, `appstore-doctor` must be on PATH or the lane refuses to submit. On Brandon's Mac the
+doctor is a clone of Bkessing/appstore-doctor at `$HQ_MAC_HOME/repos/appstore-doctor`;
+the refusal names that path.
+
+App folders: the default above is right for an app whose `fastlane/` sits in
+the app's own folder. Sneaker Drop Empire ships from `game/`, and its repo
+root holds a leftover second source tree with its own `fastlane/`: run the
+lanes from `game/fastlane`, or set `APPSTORE_DOCTOR_PROJECT=<repo>/game`, so the
+privacy check reads the shipped app and not the leftover.

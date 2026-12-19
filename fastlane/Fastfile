@@ -287,9 +287,11 @@ def presubmit_check!(asc_app_id, with_iaps: false, dry: false)
   cmd, env = doctor_command
   if cmd.nil?
     UI.user_error!(
-      "appstore-doctor not found, so the pre-submit gate cannot run.\n" \
-      "Clone Bkessing/appstore-doctor and set APPSTORE_DOCTOR_DIR to it (needs the\n" \
-      "`cryptography` package), or install it so `appstore-doctor` is on PATH.\n" \
+      "appstore-doctor not found, so the pre-submit gate cannot run. Nothing was submitted.\n" \
+      "On Brandon's Mac it lives at $HQ_MAC_HOME/repos/appstore-doctor (a clone of\n" \
+      "Bkessing/appstore-doctor at main, pulled before each run): set\n" \
+      "APPSTORE_DOCTOR_DIR=$HQ_MAC_HOME/repos/appstore-doctor (needs the `cryptography`\n" \
+      "package). Elsewhere, clone it and set APPSTORE_DOCTOR_DIR, or put `appstore-doctor` on PATH.\n" \
       "SKIP_DOCTOR=1 bypasses the gate; say why wherever you report the submit."
     )
   end
