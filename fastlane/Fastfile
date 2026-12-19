@@ -313,6 +313,197 @@ def ensure_age_rating_fields(app_id_value)
   UI.success("age rating: set #{missing.map { |k, v| "#{k}=#{v}" }.join(', ')}")
 end
 
+# ---------------------------------------------------------------------------
+# App previews (hq #631)
+# ---------------------------------------------------------------------------
+#
+# No agent had ever uploaded a preview: the four cuts for hq #631 sat on the
+# Mac for two weeks because nothing here could send them. These helpers are
+# top-level so test/preview_test.rb can run them offline against a fake ASC.
+#
+# Field names are from Apple's App Store Connect API reference (read
+# 2026-12-19): appPreviewSets (previewType, relationship
+# appStoreVersionLocalization), appPreviews (fileName, fileSize, mimeType;
+# PATCH uploaded, sourceFileChecksum, previewFrameTimeCode), uploadOperations
+# (method, url, offset, length, requestHeaders), assetDeliveryState and
+# videoDeliveryState (AWAITING_UPLOAD, UPLOAD_COMPLETE, PROCESSING, COMPLETE,
+# FAILED). Apple marks the set-based resources deprecated in favour of the App
+# Asset Library; they still work (upload_shots uses the same family), and a
+# move to the library is a separate change.
+
+# Apple's "App preview specifications", read 2026-12-19, narrowed to what we
+# ship: the 6.9/6.7/6.5in iPhone class, H.264 in .mp4 or .mov.
+def preview_limits
+  {
+    sizes: ["886x1920", "1920x886"],
+    min_s: 15.0, max_s: 30.0,
+    max_fps: 30.0,
+    profiles: ["Baseline", "Constrained Baseline", "Main", "High"],
+    max_level: 40,
+    max_bytes: 500 * 1024 * 1024,
+  }
+end
+
+# ffprobe's JSON for a file. Needs ffprobe on PATH (brew install ffmpeg).
+def preview_probe(path)
+  require "open3"
+  require "json"
+  UI.user_error!("No preview file at #{path}") unless File.file?(path)
+  out, err, st = Open3.capture3("ffprobe", "-v", "error", "-print_format", "json",
+                                "-show_streams", "-show_format", path)
+  UI.user_error!("ffprobe failed on #{path}: #{err}") unless st.success?
+  JSON.parse(out)
+rescue Errno::ENOENT
+  UI.user_error!("ffprobe not found. Install it (brew install ffmpeg); the spec check runs before any call to Apple.")
+end
+
+def preview_rate(s)
+  n, d = s.to_s.split("/").map(&:to_f)
+  d.nil? || d.zero? ? n.to_f : n / d
+end
+
+# Every way the file breaks Apple's limits, as plain sentences. Empty means it
+# passes. Checked before any call to Apple, in DRY runs too.
+def preview_spec_problems(probe, bytes)
+  lim = preview_limits
+  streams = probe["streams"] || []
+  video = streams.select { |s| s["codec_type"] == "video" }
+  audio = streams.select { |s| s["codec_type"] == "audio" }
+  problems = []
+  problems << "file is #{bytes} bytes, over Apple's 500 MB" if bytes > lim[:max_bytes]
+  if video.length != 1
+    problems << "has #{video.length} video tracks, needs exactly 1"
+  else
+    v = video.first
+    size = "#{v['width']}x#{v['height']}"
+    problems << "video is #{size}, needs #{lim[:sizes].join(' or ')}" unless lim[:sizes].include?(size)
+    problems << "video codec is #{v['codec_name']}, needs h264" unless v["codec_name"] == "h264"
+    problems << "H.264 profile is #{v['profile']}, needs High or lower" unless lim[:profiles].include?(v["profile"])
+    problems << "H.264 level is #{v['level'].to_i / 10.0}, needs 4.0 or lower" if v["level"].to_i > lim[:max_level]
+    fps = [preview_rate(v["avg_frame_rate"]), preview_rate(v["r_frame_rate"])].max
+    problems << "frame rate is #{fps.round(2)} fps, needs 30 or less" if fps > lim[:max_fps] + 0.01
+  end
+  if audio.length != 1
+    problems << "has #{audio.length} audio tracks, needs one stereo AAC track (silent is fine)"
+  else
+    a = audio.first
+    problems << "audio codec is #{a['codec_name']}, needs aac" unless a["codec_name"] == "aac"
+    problems << "audio has #{a['channels']} channels, needs stereo" unless a["channels"].to_i == 2
+  end
+  dur = probe.dig("format", "duration").to_f
+  unless dur.between?(lim[:min_s], lim[:max_s])
+    problems << "runs #{dur.round(2)} s, needs 15 to 30 s"
+  end
+  problems
+end
+
+# The still frame as Apple's HH:MM:SS:FF time code. FF counts frames at the
+# file's own rate (fastlane's tests use "00:00:01:00" for one second).
+def preview_time_code(seconds, fps, duration)
+  s = Float(seconds) rescue UI.user_error!("IRK_POSTER must be seconds, e.g. 1.5 (got #{seconds.inspect})")
+  UI.user_error!("IRK_POSTER #{s} is outside the video (0 to #{duration.round(2)} s)") if s.negative? || s >= duration
+  fps_i = fps.round
+  UI.user_error!("Cannot read the frame rate") if fps_i <= 0
+  total = (s * fps_i).round
+  ff = total % fps_i
+  secs = total / fps_i
+  format("%02d:%02d:%02d:%02d", secs / 3600, (secs / 60) % 60, secs % 60, ff)
+end
+
+# The editable version's localization for `locale`, its preview set of
+# `preview_type` (nil when absent) and that set's previews. Reads only.
+def preview_target(locale, preview_type)
+  app = asc_http(:get, "/v1/apps?filter[bundleId]=#{app_id}&limit=1")["data"].first
+  UI.user_error!("No app record for #{app_id}") if app.nil?
+  editable = %w[PREPARE_FOR_SUBMISSION DEVELOPER_REJECTED REJECTED METADATA_REJECTED INVALID_BINARY]
+  versions = asc_http(:get, "/v1/apps/#{app['id']}/appStoreVersions?filter[platform]=IOS&limit=20")["data"] || []
+  version = versions.find { |v| editable.include?(v.dig("attributes", "appVersionState") || v.dig("attributes", "appStoreState")) }
+  UI.user_error!("No editable version (#{editable.join(', ')}). Run new_version first; a preview rides a version.") if version.nil?
+  locs = asc_http(:get, "/v1/appStoreVersions/#{version['id']}/appStoreVersionLocalizations?limit=50")["data"] || []
+  loc = locs.find { |l| l.dig("attributes", "locale") == locale }
+  UI.user_error!("No #{locale} localization on version #{version.dig('attributes', 'versionString')}") if loc.nil?
+  sets = asc_http(:get, "/v1/appStoreVersionLocalizations/#{loc['id']}/appPreviewSets?limit=50")["data"] || []
+  set = sets.find { |s| s.dig("attributes", "previewType") == preview_type }
+  previews = set ? (asc_http(:get, "/v1/appPreviewSets/#{set['id']}/appPreviews?limit=10")["data"] || []) : []
+  { version: version, loc: loc, set: set, previews: previews }
+end
+
+def preview_describe(p)
+  a = p["attributes"] || {}
+  "#{a['fileName']} (asset #{a.dig('assetDeliveryState', 'state') || '?'}, " \
+    "video #{a.dig('videoDeliveryState', 'state') || '?'}, still #{a['previewFrameTimeCode'] || 'not set'})"
+end
+
+# One part of Apple's upload: the URL is unauthenticated and time-limited, so
+# no JWT. Split out so tests can stub the network.
+def preview_put_part(op, bytes)
+  require "net/http"
+  uri = URI(op["url"])
+  klass = { "PUT" => Net::HTTP::Put, "POST" => Net::HTTP::Post }.fetch(op["method"].to_s.upcase)
+  req = klass.new(uri)
+  (op["requestHeaders"] || []).each { |h| req[h["name"]] = h["value"] }
+  req.body = bytes.byteslice(op["offset"].to_i, op["length"].to_i)
+  res = Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == "https") { |http| http.request(req) }
+  UI.user_error!("Upload part at #{op['offset']} -> #{res.code}") unless res.code.to_i.between?(200, 299)
+end
+
+def preview_sleep(seconds)
+  sleep(seconds)
+end
+
+# Reserve, send the parts, commit with the MD5, wait for Apple to finish
+# processing, then set the still frame and read it back. Apple refuses a frame
+# time code until processing is COMPLETE (fastlane's AppPreview.create learned
+# this), and the still cannot be changed after the video is approved, so a
+# read-back that differs fails loudly.
+def upload_app_preview!(set_id, path, time_code, wait_minutes: 20, poll_seconds: 30)
+  require "digest/md5"
+  bytes = File.binread(path)
+  mime = File.extname(path).downcase == ".mov" ? "video/quicktime" : "video/mp4"
+  preview = asc_http(:post, "/v1/appPreviews", {
+    "data" => {
+      "type" => "appPreviews",
+      "attributes" => { "fileName" => File.basename(path), "fileSize" => bytes.bytesize, "mimeType" => mime },
+      "relationships" => { "appPreviewSet" => { "data" => { "type" => "appPreviewSets", "id" => set_id } } }
+    }
+  })["data"]
+  ops = preview.dig("attributes", "uploadOperations") || []
+  UI.user_error!("Apple returned no upload operations for #{File.basename(path)}") if ops.empty?
+  ops.each { |op| preview_put_part(op, bytes) }
+  UI.message("Sent #{ops.length} part(s), #{bytes.bytesize} bytes")
+  asc_http(:patch, "/v1/appPreviews/#{preview['id']}", {
+    "data" => { "type" => "appPreviews", "id" => preview["id"],
+                "attributes" => { "uploaded" => true, "sourceFileChecksum" => Digest::MD5.hexdigest(bytes) } }
+  })
+
+  waited = 0
+  loop do
+    preview = asc_http(:get, "/v1/appPreviews/#{preview['id']}")["data"]
+    states = [preview.dig("attributes", "assetDeliveryState"), preview.dig("attributes", "videoDeliveryState")].compact
+    if states.any? { |s| s["state"] == "FAILED" }
+      errs = states.flat_map { |s| s["errors"] || [] }.map { |e| [e["code"], e["description"]].compact.join(" - ") }
+      UI.user_error!("Apple failed to process #{File.basename(path)}: #{errs.join('; ')}. " \
+                     "The record #{preview['id']} stays; run remove_preview, fix the file, upload again.")
+    end
+    break if !states.empty? && states.all? { |s| s["state"] == "COMPLETE" }
+    if waited >= wait_minutes * 60
+      UI.user_error!("Still processing after #{wait_minutes} min (#{preview_describe(preview)}). " \
+                     "Raise IRK_PREVIEW_WAIT_MIN and run again with REPLACE=1, or set the still in App Store Connect before submitting.")
+    end
+    UI.message("Processing: #{preview_describe(preview)}")
+    preview_sleep(poll_seconds)
+    waited += poll_seconds
+  end
+
+  asc_http(:patch, "/v1/appPreviews/#{preview['id']}", {
+    "data" => { "type" => "appPreviews", "id" => preview["id"], "attributes" => { "previewFrameTimeCode" => time_code } }
+  })
+  back = asc_http(:get, "/v1/appPreviews/#{preview['id']}")["data"]
+  got = back.dig("attributes", "previewFrameTimeCode")
+  UI.user_error!("Still frame read back as #{got.inspect}, asked for #{time_code}. Fix it before submitting: Apple locks the still once the video is approved.") if got != time_code
+  back
+end
+
 platform :ios do
 
   # -------------------------------------------------------------------------
@@ -1371,6 +1562,10 @@ platform :ios do
   end
 
   desc "Replace BOTH iPhone screenshot sets. IRK_SHOTS_DIR=<dir with 65/ subdir>"
+  # ORDER: files upload one by one in file-name order (or IRK_SHOT_NAMES
+  # order when set), and Apple appends each to the end of the emptied set, so
+  # the store shows them in that order. To reorder, rename the files
+  # (01-, 02-, ...) or pass IRK_SHOT_NAMES; no other lane is needed.
   # The previous version of this lane wrote only APP_IPHONE_65. That is the
   # SECONDARY set: APP_IPHONE_67 (6.9in) is what modern iPhones render in search
   # results, so updating one silently left the other serving stale artwork to
@@ -1464,6 +1659,107 @@ platform :ios do
       files.each { |f| set.upload_screenshot(path: f, wait_for_processing: true) }
       UI.success("#{locale_code} #{display_type}: #{files.length} screenshots")
     end
+  end
+
+  # -------------------------------------------------------------------------
+  # App previews (hq #631). Helpers and field sources are above the platform
+  # block. A preview rides the editable version: it goes live when that
+  # version does, and comes off by removing it from a later version.
+  # -------------------------------------------------------------------------
+
+  desc "Check a preview file against Apple's limits. IRK_PREVIEW=<mp4>. No Apple calls."
+  lane :check_preview do
+    path = irk("PREVIEW")
+    probe = preview_probe(path)
+    problems = preview_spec_problems(probe, File.size(path))
+    UI.user_error!("#{File.basename(path)} is refused:\n  - #{problems.join("\n  - ")}") unless problems.empty?
+    UI.success("#{File.basename(path)} meets Apple's preview limits (#{probe.dig('format', 'duration').to_f.round(2)} s)")
+  end
+
+  desc "Put one app preview on the editable version and set its still frame."
+  desc "IRK_PREVIEW=<mp4> IRK_POSTER=<seconds> [IRK_PREVIEW_LOCALE=en-US] [IRK_PREVIEW_TYPE=IPHONE_67] [REPLACE=1] [DRY=1]"
+  # The still frame (IRK_POSTER) is set in the same run as the upload because
+  # Apple locks it once the video is approved; a read-back that differs fails
+  # the lane. The file is checked against Apple's limits before any call to
+  # Apple, so a bad cut never leaves a half-made record. A set that already
+  # has a preview is refused unless REPLACE=1, which removes the old one(s)
+  # first. DRY=1 reads Apple and prints what it would do, writing nothing.
+  lane :upload_preview do
+    path = irk("PREVIEW")
+    path = File.expand_path(path, "..") unless path.start_with?("/") || File.exist?(path)
+    poster = irk("POSTER")
+    locale = irk("PREVIEW_LOCALE", required: false, default: "en-US")
+    ptype = irk("PREVIEW_TYPE", required: false, default: "IPHONE_67")
+    dry = ENV["DRY"] == "1"
+    replace = ENV["REPLACE"] == "1"
+
+    probe = preview_probe(path)
+    problems = preview_spec_problems(probe, File.size(path))
+    UI.user_error!("#{File.basename(path)} is refused before any call to Apple:\n  - #{problems.join("\n  - ")}") unless problems.empty?
+    video = probe["streams"].find { |st| st["codec_type"] == "video" }
+    duration = probe.dig("format", "duration").to_f
+    code = preview_time_code(poster, preview_rate(video["avg_frame_rate"]), duration)
+    UI.message("File: #{File.basename(path)}, #{video['width']}x#{video['height']}, #{duration.round(2)} s, #{File.size(path)} bytes, passes Apple's limits")
+    UI.message("Still frame: #{poster} s = #{code}")
+
+    connect!
+    t = preview_target(locale, ptype)
+    UI.message("App: #{app_id}, version #{t[:version].dig('attributes', 'versionString')} " \
+               "(#{t[:version].dig('attributes', 'appVersionState') || t[:version].dig('attributes', 'appStoreState')}), #{locale}, #{ptype}")
+    if t[:set].nil?
+      UI.message("Preview set: none yet, would create #{ptype}")
+    else
+      UI.message("Preview set: #{t[:set]['id']}, #{t[:previews].length} preview(s)")
+      t[:previews].each { |pv| UI.message("  existing: #{preview_describe(pv)}") }
+    end
+    if t[:previews].any? && !replace
+      UI.user_error!("#{ptype} already has #{t[:previews].length} preview(s). Run with REPLACE=1 to swap, or remove_preview first.")
+    end
+    if dry
+      UI.message("Would #{t[:previews].any? ? "remove #{t[:previews].length} preview(s), then " : ''}upload #{File.basename(path)} and set the still to #{code}")
+      UI.success("DRY=1, nothing changed on App Store Connect.")
+      next
+    end
+
+    set = t[:set] || asc_http(:post, "/v1/appPreviewSets", {
+      "data" => { "type" => "appPreviewSets", "attributes" => { "previewType" => ptype },
+                  "relationships" => { "appStoreVersionLocalization" => {
+                    "data" => { "type" => "appStoreVersionLocalizations", "id" => t[:loc]["id"] } } } }
+    })["data"]
+    t[:previews].each do |pv|
+      asc_http(:delete, "/v1/appPreviews/#{pv['id']}")
+      UI.important("Removed #{preview_describe(pv)}")
+    end
+    wait = irk("PREVIEW_WAIT_MIN", required: false, default: "20").to_i
+    back = upload_app_preview!(set["id"], path, code, wait_minutes: wait)
+    UI.success("Preview on #{ptype}: #{preview_describe(back)}")
+  end
+
+  desc "Remove the app preview(s) from the editable version: the undo for upload_preview."
+  desc "[IRK_PREVIEW_LOCALE=en-US] [IRK_PREVIEW_TYPE=IPHONE_67] [IRK_PREVIEW_ID=<one id>] [DRY=1]"
+  # The live page keeps its video until a version without it goes live, so
+  # this undoes on the next version, as the #631 bet rows say.
+  lane :remove_preview do
+    locale = irk("PREVIEW_LOCALE", required: false, default: "en-US")
+    ptype = irk("PREVIEW_TYPE", required: false, default: "IPHONE_67")
+    only = ENV["IRK_PREVIEW_ID"].to_s.strip
+    connect!
+    t = preview_target(locale, ptype)
+    targets = only.empty? ? t[:previews] : t[:previews].select { |pv| pv["id"] == only }
+    UI.message("Version #{t[:version].dig('attributes', 'versionString')}, #{locale}, #{ptype}: #{t[:previews].length} preview(s)")
+    if targets.empty?
+      UI.success("Nothing to remove#{only.empty? ? '' : " (no preview #{only} here)"}.")
+      next
+    end
+    targets.each do |pv|
+      if ENV["DRY"] == "1"
+        UI.message("Would remove #{preview_describe(pv)}")
+      else
+        asc_http(:delete, "/v1/appPreviews/#{pv['id']}")
+        UI.important("Removed #{preview_describe(pv)}")
+      end
+    end
+    UI.success(ENV["DRY"] == "1" ? "DRY=1, nothing changed on App Store Connect." : "Removed #{targets.length} preview(s).")
   end
 
   desc "Pull the live ASC listing into fastlane/metadata/ as the source of truth."

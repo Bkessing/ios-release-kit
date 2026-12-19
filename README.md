@@ -106,6 +106,7 @@ your own Fastfile and coexists fine.
 | `IRK_APP_NAME` | no | display name, defaults to the scheme |
 | `IRK_EXPORT_PROFILE` | no | provisioning profile name — see manual signing below |
 | `IRK_SHOTS_DIR` | for `upload_shots` | screenshots directory |
+| `IRK_PREVIEW`, `IRK_POSTER` | for `upload_preview` | preview file (.mp4) and still frame in seconds |
 | `IRK_CONTACT_*` | for `public_beta` | review contact first/last/email/phone |
 
 Auth is an App Store Connect API key, from your app's gitignored `fastlane/.env`:
@@ -153,7 +154,10 @@ surfacing later as a confusing Apple error.
 
 | Lane | Does |
 |---|---|
-| `upload_shots` | replace **both** iPhone screenshot sets, with size validation |
+| `upload_shots` | replace **both** iPhone screenshot sets, with size validation. Uploads in file-name order |
+| `check_preview` | check a preview file against Apple's limits (ffprobe), no Apple calls |
+| `upload_preview` | put one app preview on the editable version and set its still frame. `DRY=1`, `REPLACE=1` |
+| `remove_preview` | take the preview(s) off the editable version (the undo). `DRY=1` |
 | `pull_metadata` | pull the live listing into `fastlane/metadata/` |
 | `push_metadata` | push it back. Submits nothing |
 | `stage` | support URL + App Review contact details |
@@ -218,6 +222,13 @@ Apple also stops a feed nobody collects from, and the only tell is
 in search results; `APP_IPHONE_65` is secondary. Writing only one silently
 leaves the other serving stale artwork to most of your traffic. `upload_shots`
 writes both and validates pixel dimensions from the PNG header before uploading.
+
+**The preview's still frame is set once.** Apple refuses a still frame time
+until the video has finished processing, and locks it once the video is
+approved. `upload_preview` waits for processing, sets the still in the same
+run, reads it back and fails if it differs. It also checks the file against
+Apple's limits (886x1920, 15 to 30 s, 30 fps or less, H.264 up to High 4.0,
+stereo AAC, 500 MB) with `ffprobe` before any call to Apple.
 
 **The resubmit race.** Cancelling a submission does not free the version
 immediately — Apple takes time to move it out of the queue, and attaching during
