@@ -540,13 +540,15 @@ def finish_app_preview!(preview_id, name, time_code, wait_minutes: 20, poll_seco
     if st[:all].any? { |s| s["state"] == "FAILED" }
       errs = st[:all].flat_map { |s| s["errors"] || [] }.map { |e| [e["code"], e["description"]].compact.join(" - ") }
       UI.user_error!("Apple failed to process #{name}: #{errs.join('; ')}. " \
-                     "The record #{preview_id} stays; run remove_preview, fix the file, upload again.")
+                     "The record #{preview_id} stays; run remove_preview IRK_PREVIEW_ID=#{preview_id} (never without the id: " \
+                     "that clears the whole set, the working video too), fix the file, upload again.")
     end
     break if st[:decide] && st[:decide]["state"] == "COMPLETE"
     if waited >= wait_minutes * 60
       UI.user_error!("Still processing after #{wait_minutes} min (#{preview_describe(preview)}). " \
-                     "Run the same command again with IRK_PREVIEW_WAIT_MIN=120 (no REPLACE): it finds this upload " \
-                     "by file name and checksum, does not send it again, and only waits and sets the still.")
+                     "Run the same command again with IRK_PREVIEW_WAIT_MIN=120 (keep REPLACE=1 if you had it): it finds this " \
+                     "upload by file name and checksum, does not send it again, waits, sets the still, and with " \
+                     "REPLACE=1 removes the other previews.")
     end
     UI.message("Processing: #{preview_describe(preview)}")
     preview_sleep(poll_seconds)
@@ -1766,6 +1768,7 @@ platform :ios do
     dry = preview_dry?
     replace = ENV["REPLACE"] == "1"
     wait = irk("PREVIEW_WAIT_MIN", required: false, default: "20").to_i
+    UI.user_error!("IRK_PREVIEW_WAIT_MIN must be a whole number of minutes above 0 (got #{irk('PREVIEW_WAIT_MIN', required: false, default: '20').inspect})") unless wait.positive?
 
     probe = preview_probe(path)
     problems = preview_spec_problems(probe, File.size(path))
@@ -1787,14 +1790,25 @@ platform :ios do
       t[:previews].each { |pv| UI.message("  existing: #{preview_describe(pv)}") }
     end
     same = preview_same_file(t[:previews], path)
-    if same && !replace
+    if same
+      others = t[:previews].reject { |pv| pv["id"] == same["id"] }
       UI.message("This file is already on #{ptype} (#{preview_describe(same)}): finishing it, no new upload")
       if dry
         UI.message("Would wait for processing and set the still to #{code}")
+        UI.message("Would then #{replace ? 'remove' : 'leave'} #{others.length} other preview(s)") unless others.empty?
         UI.success("DRY run, nothing changed on App Store Connect.")
         next
       end
       back = finish_app_preview!(same["id"], File.basename(path), code, wait_minutes: wait)
+      others.each do |pv|
+        if replace
+          asc_http(:delete, "/v1/appPreviews/#{pv['id']}")
+          UI.important("Removed #{preview_describe(pv)}")
+        else
+          UI.important("Still on the page, ahead of or beside the new video: #{preview_describe(pv)}. " \
+                       "Remove it with remove_preview IRK_PREVIEW_ID=#{pv['id']}")
+        end
+      end
       UI.success("Preview on #{ptype}: #{preview_describe(back)}")
       next
     end
@@ -1802,8 +1816,9 @@ platform :ios do
       UI.user_error!("#{ptype} already has #{t[:previews].length} preview(s). Run with REPLACE=1 to swap, or remove_preview first.")
     end
     # REPLACE uploads first and removes the old video(s) after the new one is
-    # processed and its still read back, so every failure leaves a working
-    # video. A set holds at most 3; when it is full the old ones go first.
+    # processed and its still read back, so a failure leaves a working video.
+    # A set holds at most 3; when it is full the old ones go first, so a
+    # failure on a full set leaves none (we never hold 3).
     full = t[:previews].length >= 3
     if dry
       plan = if t[:previews].empty? then "upload #{File.basename(path)}"

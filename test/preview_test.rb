@@ -63,6 +63,8 @@ class FakeASC
         { "method" => "PUT", "url" => "https://up/1", "offset" => 0, "length" => 4, "requestHeaders" => [] },
         { "method" => "PUT", "url" => "https://up/2", "offset" => 4, "length" => 3, "requestHeaders" => [] },
       ] } } }
+    in [:delete, %r{\A/v1/appPreviews/}]
+      {}
     in [:patch, %r{\A/v1/appPreviews/(P1|OLD\d)\z}]
       code = body.dig("data", "attributes", "previewFrameTimeCode")
       @still = code if code && !@ignore_still
@@ -298,8 +300,8 @@ class PreviewStateTest < Minitest::Test
     asc = FakeASC.new(processing_polls: 100)
     with_file do |f|
       e = assert_raises(UserError) { asc.upload_app_preview!("S67", f, "00:00:01:00", wait_minutes: 1) }
-      assert_match(/IRK_PREVIEW_WAIT_MIN=120 \(no REPLACE\)/, e.message)
-      refute_match(/REPLACE=1/, e.message)
+      assert_match(/IRK_PREVIEW_WAIT_MIN=120 \(keep REPLACE=1/, e.message)
+      assert_match(/keep REPLACE=1/, e.message)
     end
   end
 
@@ -376,5 +378,83 @@ class PutPartTest < Minitest::Test
   def test_unknown_method_is_a_sentence
     e = assert_raises(UserError) { FakeASC.new.real_put_part(op(method: "PATCH"), "ABCDEFG") }
     assert_match(/knows PUT and POST only/, e.message)
+  end
+end
+
+# The upload_preview lane itself, run against the fake (stub loader: the lane
+# body is lifted out of the Fastfile and run inside the fake). ffprobe is
+# replaced by a fixed probe so no real video is needed.
+LANE_BODY = SRC[/^  lane :upload_preview do\n(.*?)^  end\n/m, 1] or abort("upload_preview lane not found")
+IRK_DEF = SRC[/^def irk\(.*?^end\n/m] or abort("irk not found")
+class LaneASC < FakeASC
+  def connect! = nil
+  def preview_probe(_path) = probe_of
+  class_eval(IRK_DEF)
+  class_eval("def run_upload_preview\n#{LANE_BODY.gsub(/\bUI\./, 'ui.').gsub(/^(\s*)next\b/, '\1return')}\nend")
+end
+
+class UploadPreviewLaneTest < Minitest::Test
+  def run_lane(env, **fake)
+    Dir.mktmpdir do |d|
+      f = File.join(d, "drop.mp4")
+      File.binwrite(f, "ABCDEFG")
+      sum = Digest::MD5.hexdigest("ABCDEFG")
+      fake[:existing_previews]&.each { |pv| pv["attributes"]["sourceFileChecksum"] = sum if pv["attributes"].delete("same") }
+      keys = env.merge("IRK_PREVIEW" => f, "IRK_POSTER" => "1.5", "IRK_APP_ID" => "com.example.app")
+      old = keys.keys.to_h { |k| [k, ENV[k]] }
+      keys.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+      asc = LaneASC.new(**fake)
+      begin
+        yield asc
+      ensure
+        old.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+      end
+      asc
+    end
+  end
+
+  def same_pv(id) = { "id" => id, "attributes" => { "fileName" => "drop.mp4", "same" => true } }
+  def old_pv(id) = { "id" => id, "attributes" => { "fileName" => "old.mp4" } }
+
+  # Finding 1: a REPLACE run timed out, the rerun (with REPLACE) must remove the old video.
+  def test_rerun_with_replace_removes_the_other_previews
+    run_lane({ "REPLACE" => "1" }, existing_previews: [old_pv("OLD1"), same_pv("OLD2")], processing_polls: 0) do |asc|
+      asc.run_upload_preview
+      deletes = asc.writes.select { |c| c[0] == :delete }.map { |c| c[1] }
+      assert_equal ["/v1/appPreviews/OLD1"], deletes
+      assert asc.writes.none? { |c| c[0] == :post }, "no second upload"
+    end
+  end
+
+  # Finding 1, no REPLACE: succeeds but names the leftover with its id.
+  def test_rerun_without_replace_names_the_leftover
+    run_lane({ "REPLACE" => nil }, existing_previews: [old_pv("OLD1"), same_pv("OLD2")], processing_polls: 0) do |asc|
+      asc.run_upload_preview
+      assert asc.writes.none? { |c| c[0] == :delete }
+      assert asc.ui.log.any? { |l| l.start_with?("!") && l.include?("remove_preview IRK_PREVIEW_ID=OLD1") }
+    end
+  end
+
+  # Finding 2: the failure message names the failed record, never a bare remove_preview.
+  def test_processing_failure_message_names_the_record
+    run_lane({ "REPLACE" => "1" }, existing_previews: [old_pv("OLD1")], fail_processing: true) do |asc|
+      e = assert_raises(UserError) { asc.run_upload_preview }
+      assert_match(/remove_preview IRK_PREVIEW_ID=P1/, e.message)
+      assert asc.writes.none? { |c| c[0] == :delete }, "old working video stays"
+    end
+  end
+
+  def test_bad_wait_is_refused_before_any_call
+    run_lane({ "IRK_PREVIEW_WAIT_MIN" => "abc" }) do |asc|
+      assert_raises(UserError) { asc.run_upload_preview }
+      assert_empty asc.calls
+    end
+  end
+
+  def test_first_upload_on_empty_set
+    run_lane({ "REPLACE" => nil }, existing: 0, processing_polls: 0) do |asc|
+      asc.run_upload_preview
+      assert asc.writes.any? { |c| c[0] == :post && c[1] == "/v1/appPreviews" }
+    end
   end
 end
