@@ -344,7 +344,10 @@ def ensure_public_group!(name: public_group_name, limit: public_link_limit)
       })["data"] || group
       UI.success("Set #{diff.keys.join(', ')} on '#{name}'")
     rescue StandardError => e
-      UI.important("Apple refused the public link settings on '#{name}' (#{e.message.lines.first.to_s.strip}). " \
+      # Only Apple's "not allowed yet" answers (409, 422) mean wait for review;
+      # an expired key, a 5xx or a bad attribute must fail the lane.
+      raise unless e.message.to_s.match?(/-> (409|422)\b/)
+      UI.important("Apple refused the public link settings on '#{name}'. Its answer:\n#{e.message}\n" \
                    "If the group has no approved build yet, run ensure_public_group again after Beta App Review.")
       return group
     end
@@ -416,12 +419,19 @@ end
 def distribute_public!(build_number, what_to_test, name: public_group_name)
   UI.user_error!("Set BUILD=<build number> (the build to send; never the latest by default)") if build_number.to_s.strip.empty?
   UI.user_error!("Set CHANGELOG=<What to Test for this build>") if what_to_test.to_s.strip.empty?
+  number = build_number.to_s.strip
+  UI.user_error!("BUILD must be digits and dots only (got #{number.inspect})") unless number.match?(/\A\d+(\.\d+)*\z/)
   app = asc_app!
   group = find_public_group(app, name)
   UI.user_error!("No external group '#{name}'. Run ensure_public_group first") if group.nil?
 
-  build = asc_http(:get, "/v1/builds?filter[app]=#{app['id']}&filter[version]=#{build_number.to_s.strip}&limit=5")["data"].first
-  UI.user_error!("No build #{build_number} for #{app_id}") if build.nil?
+  rows = asc_http(:get, "/v1/builds?filter[app]=#{app['id']}&filter[version]=#{number}&limit=5")["data"]
+  UI.user_error!("No build #{number} for #{app_id}") if rows.empty?
+  unless rows.size == 1 && rows.first.dig("attributes", "version") == number
+    UI.user_error!("Expected exactly one build #{number}, Apple returned: " \
+                   "#{rows.map { |b| "#{b['id']} (version #{b.dig('attributes', 'version').inspect})" }.join(', ')}")
+  end
+  build = rows.first
   UI.user_error!("Build #{build_number} has expired") if build.dig("attributes", "expired")
   state = build.dig("attributes", "processingState")
   UI.user_error!("Build #{build_number} is #{state}, not VALID yet; try again when processing ends") unless state == "VALID"
@@ -440,16 +450,9 @@ def distribute_public!(build_number, what_to_test, name: public_group_name)
     })
   end
 
-  in_group = asc_http(:get, "/v1/betaGroups/#{group['id']}/builds?limit=200")["data"].any? { |b| b["id"] == build["id"] }
-  unless in_group
-    asc_http(:post, "/v1/betaGroups/#{group['id']}/relationships/builds", {
-      "data" => [{ "type" => "builds", "id" => build["id"] }]
-    })
-    UI.success("Added build #{build_number} to '#{name}'")
-  end
-
   detail = asc_http(:get, "/v1/builds/#{build['id']}/buildBetaDetail")["data"]
   ext = detail.dig("attributes", "externalBuildState")
+  UI.message("autoNotifyEnabled for build #{number}: #{detail.dig('attributes', 'autoNotifyEnabled').inspect}")
   if %w[WAITING_FOR_BETA_REVIEW IN_BETA_REVIEW BETA_APPROVED READY_FOR_BETA_TESTING IN_BETA_TESTING].include?(ext)
     UI.message("Build #{build_number} external state: #{ext}; nothing to submit")
   else
@@ -458,6 +461,14 @@ def distribute_public!(build_number, what_to_test, name: public_group_name)
                   "relationships" => { "build" => { "data" => { "type" => "builds", "id" => build["id"] } } } }
     })
     UI.success("Submitted build #{build_number} to Beta App Review")
+  end
+
+  in_group = asc_http(:get, "/v1/betaGroups/#{group['id']}/builds?limit=200")["data"].any? { |b| b["id"] == build["id"] }
+  unless in_group
+    asc_http(:post, "/v1/betaGroups/#{group['id']}/relationships/builds", {
+      "data" => [{ "type" => "builds", "id" => build["id"] }]
+    })
+    UI.success("Added build #{build_number} to '#{name}'")
   end
   build
 end

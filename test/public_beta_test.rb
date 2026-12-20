@@ -167,6 +167,17 @@ class PublicBetaTest < Minitest::Test
     g = asc.ensure_public_group!
     assert_equal "G-ext", g["id"]
     assert asc.log.any? { |l| l.start_with?("!Apple refused the public link") }
+    assert asc.log.any? { |l| l.include?("not allowed") }, "Apple's own words are shown"
+  end
+
+  def test_other_failures_are_raised_not_swallowed
+    asc = FakeASC.new
+    asc.define_singleton_method(:asc_http) do |m, path, body = nil|
+      raise UserError, "ASC PATCH #{path} -> 401\ntoken expired" if m == :patch
+      super(m, path, body)
+    end
+    e = assert_raises(UserError) { asc.ensure_public_group! }
+    assert_includes e.message, "401"
   end
 
   # set_beta_info!
@@ -243,6 +254,38 @@ class PublicBetaTest < Minitest::Test
     asc.builds[0]["attributes"].merge!("processingState" => "VALID", "expired" => true)
     assert_raises(UserError) { asc.distribute_public!("202612200101", "Play.") }
     assert_empty asc.writes
+  end
+
+  def test_distribute_refuses_two_rows_for_one_number
+    asc = ready_asc
+    asc.builds.unshift({ "id" => "B999", "attributes" => { "version" => "202612200101", "processingState" => "VALID", "expired" => false } })
+    e = assert_raises(UserError) { asc.distribute_public!("202612200101", "Play.") }
+    assert_includes e.message, "B999"
+    assert_empty asc.writes
+  end
+
+  def test_distribute_refuses_row_with_other_version
+    asc = ready_asc
+    asc.builds.replace([{ "id" => "B999", "attributes" => { "version" => "999", "processingState" => "VALID", "expired" => false } }])
+    asc.define_singleton_method(:asc_http) do |m, path, body = nil|
+      return { "data" => @builds } if path.include?("/v1/builds?")
+      super(m, path, body)
+    end
+    assert_raises(UserError) { asc.distribute_public!("202612200101", "Play.") }
+    assert_empty asc.writes
+  end
+
+  def test_distribute_refuses_injected_build_value
+    asc = ready_asc
+    assert_raises(UserError) { asc.distribute_public!("1&filter[expired]=true", "Play.") }
+    assert_empty asc.calls
+  end
+
+  def test_distribute_submits_before_adding_to_group
+    asc = ready_asc
+    asc.distribute_public!("202612200101", "Play.")
+    paths = asc.writes.map { |w| w[1] }
+    assert_operator paths.index("/v1/betaAppReviewSubmissions"), :<, paths.index { |x| x.end_with?("/relationships/builds") }
   end
 
   def test_distribute_without_group_fails_before_writing
