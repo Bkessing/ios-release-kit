@@ -284,6 +284,218 @@ def ensure_internal_group!(email, first: nil, last: nil)
   group
 end
 
+# ---------------------------------------------------------------------------
+# Public TestFlight beta (hq #881). Raw ASC calls only, for the same reason as
+# ensure_internal_group! above: pilot's group helpers drifted under us twice.
+# None of these ever reads or writes an internal group.
+# ---------------------------------------------------------------------------
+
+def public_group_name
+  irk("EXTERNAL_GROUPS", required: false, default: "Public Beta").split(",").first.strip
+end
+
+def public_link_limit
+  irk("PUBLIC_LINK_LIMIT", required: false, default: "1000").to_i
+end
+
+def asc_app!
+  app = asc_http(:get, "/v1/apps?filter[bundleId]=#{app_id}&limit=1")["data"].first
+  UI.user_error!("No app record for #{app_id}. Create it in ASC first (create_app prints the steps)") if app.nil?
+  app
+end
+
+# The external group named `name`, or nil. Internal groups are skipped even
+# when one carries the same name, so nothing below can patch one by accident.
+def find_public_group(app, name)
+  asc_http(:get, "/v1/apps/#{app['id']}/betaGroups?limit=200")["data"]
+    .reject { |g| g.dig("attributes", "isInternalGroup") }
+    .find { |g| g.dig("attributes", "name").to_s.casecmp?(name) }
+end
+
+# Make sure the app has an external group `name` with a public link capped at
+# `limit` and feedback on. Creates it if missing, then patches only the
+# attributes that differ. Apple may refuse to turn the link on until the group
+# has an approved build; that is reported, not raised, so the lane can be run
+# again after Beta App Review. Returns the group (with publicLink once on).
+def ensure_public_group!(name: public_group_name, limit: public_link_limit)
+  UI.user_error!("IRK_PUBLIC_LINK_LIMIT must be 1 to 10000 (got #{limit})") unless (1..10_000).cover?(limit)
+  app = asc_app!
+  group = find_public_group(app, name)
+  if group.nil?
+    group = asc_http(:post, "/v1/betaGroups", {
+      "data" => {
+        "type" => "betaGroups",
+        "attributes" => { "name" => name, "isInternalGroup" => false, "feedbackEnabled" => true },
+        "relationships" => { "app" => { "data" => { "type" => "apps", "id" => app["id"] } } }
+      }
+    })["data"]
+    UI.success("Created external group '#{name}'")
+  else
+    UI.message("External group exists: #{name}")
+  end
+
+  want = { "publicLinkEnabled" => true, "publicLinkLimitEnabled" => true,
+           "publicLinkLimit" => limit, "feedbackEnabled" => true }
+  diff = want.reject { |k, v| group.dig("attributes", k) == v }
+  unless diff.empty?
+    begin
+      group = asc_http(:patch, "/v1/betaGroups/#{group['id']}", {
+        "data" => { "type" => "betaGroups", "id" => group["id"], "attributes" => diff }
+      })["data"] || group
+      UI.success("Set #{diff.keys.join(', ')} on '#{name}'")
+    rescue StandardError => e
+      # Only Apple's "not allowed yet" answers (409, 422) mean wait for review;
+      # an expired key, a 5xx or a bad attribute must fail the lane.
+      raise unless e.message.to_s.match?(/-> (409|422)\b/)
+      UI.important("Apple refused the public link settings on '#{name}'. Its answer:\n#{e.message}\n" \
+                   "If the group has no approved build yet, run ensure_public_group again after Beta App Review.")
+      return group
+    end
+  end
+  link = group.dig("attributes", "publicLink")
+  if link.to_s.empty?
+    UI.important("No public link yet on '#{name}'.")
+  else
+    UI.success("PUBLIC LINK #{link} (cap #{group.dig('attributes', 'publicLinkLimit')})")
+  end
+  group
+end
+
+# The app's TestFlight test information (en-US): description, feedback email,
+# marketing and privacy URLs, plus the Beta App Review contact and note. Reads
+# first and writes only what differs; never blanks a field it has no value for.
+def set_beta_info!(description:, feedback_email:, privacy_url:, marketing_url: nil, review_note: nil)
+  UI.user_error!("Beta description is empty (fastlane/beta/description.txt)") if description.to_s.strip.empty?
+  UI.user_error!("Set IRK_BETA_FEEDBACK_EMAIL") if feedback_email.to_s.strip.empty?
+  UI.user_error!("Set IRK_BETA_PRIVACY_URL (Apple requires it for external testers)") if privacy_url.to_s.strip.empty?
+  UI.user_error!("Set IRK_CONTACT_PHONE (Apple requires a review contact phone)") if contact_phone.to_s.strip.empty?
+  app = asc_app!
+
+  want = { "description" => description.to_s.strip, "feedbackEmail" => feedback_email.to_s.strip,
+           "privacyPolicyUrl" => privacy_url.to_s.strip }
+  want["marketingUrl"] = marketing_url.to_s.strip unless marketing_url.to_s.strip.empty?
+  loc = asc_http(:get, "/v1/apps/#{app['id']}/betaAppLocalizations?limit=50")["data"]
+          .find { |l| l.dig("attributes", "locale") == "en-US" }
+  if loc.nil?
+    asc_http(:post, "/v1/betaAppLocalizations", {
+      "data" => { "type" => "betaAppLocalizations", "attributes" => want.merge("locale" => "en-US"),
+                  "relationships" => { "app" => { "data" => { "type" => "apps", "id" => app["id"] } } } }
+    })
+    UI.success("Created en-US test information")
+  else
+    diff = want.reject { |k, v| loc.dig("attributes", k) == v }
+    if diff.empty?
+      UI.message("en-US test information already current")
+    else
+      asc_http(:patch, "/v1/betaAppLocalizations/#{loc['id']}", {
+        "data" => { "type" => "betaAppLocalizations", "id" => loc["id"], "attributes" => diff }
+      })
+      UI.success("Updated test information: #{diff.keys.join(', ')}")
+    end
+  end
+
+  # betaAppReviewDetails shares the app's id.
+  detail = asc_http(:get, "/v1/apps/#{app['id']}/betaAppReviewDetail")["data"]
+  want = { "contactFirstName" => contact_first.to_s, "contactLastName" => contact_last.to_s,
+           "contactEmail" => contact_email.to_s, "contactPhone" => contact_phone.to_s,
+           "demoAccountRequired" => false }
+  want["notes"] = review_note.to_s.strip unless review_note.to_s.strip.empty?
+  want.reject! { |k, v| v == "" }
+  diff = want.reject { |k, v| detail.dig("attributes", k) == v }
+  if diff.empty?
+    UI.message("Beta App Review contact already current")
+  else
+    asc_http(:patch, "/v1/betaAppReviewDetails/#{detail['id']}", {
+      "data" => { "type" => "betaAppReviewDetails", "id" => detail["id"], "attributes" => diff }
+    })
+    UI.success("Updated Beta App Review details: #{diff.keys.join(', ')}")
+  end
+end
+
+# Send build `build_number` (CFBundleVersion, as uploaded) to the external
+# group: set its What to Test, add it to the group, submit it to Beta App
+# Review. Only the build named, never "the latest". Each step reads first, so
+# a second run after a partial failure finishes the job without duplicates.
+def distribute_public!(build_number, what_to_test, name: public_group_name)
+  UI.user_error!("Set BUILD=<build number> (the build to send; never the latest by default)") if build_number.to_s.strip.empty?
+  UI.user_error!("Set CHANGELOG=<What to Test for this build>") if what_to_test.to_s.strip.empty?
+  number = build_number.to_s.strip
+  UI.user_error!("BUILD must be digits and dots only (got #{number.inspect})") unless number.match?(/\A\d+(\.\d+)*\z/)
+  app = asc_app!
+  group = find_public_group(app, name)
+  UI.user_error!("No external group '#{name}'. Run ensure_public_group first") if group.nil?
+
+  rows = asc_http(:get, "/v1/builds?filter[app]=#{app['id']}&filter[version]=#{number}&limit=5")["data"]
+  UI.user_error!("No build #{number} for #{app_id}") if rows.empty?
+  unless rows.size == 1 && rows.first.dig("attributes", "version") == number
+    UI.user_error!("Expected exactly one build #{number}, Apple returned: " \
+                   "#{rows.map { |b| "#{b['id']} (version #{b.dig('attributes', 'version').inspect})" }.join(', ')}")
+  end
+  build = rows.first
+  UI.user_error!("Build #{build_number} has expired") if build.dig("attributes", "expired")
+  state = build.dig("attributes", "processingState")
+  UI.user_error!("Build #{build_number} is #{state}, not VALID yet; try again when processing ends") unless state == "VALID"
+
+  locs = asc_http(:get, "/v1/builds/#{build['id']}/betaBuildLocalizations?limit=50")["data"]
+  loc = locs.find { |l| l.dig("attributes", "locale") == "en-US" }
+  text = what_to_test.to_s.strip
+  if loc.nil?
+    asc_http(:post, "/v1/betaBuildLocalizations", {
+      "data" => { "type" => "betaBuildLocalizations", "attributes" => { "locale" => "en-US", "whatsNew" => text },
+                  "relationships" => { "build" => { "data" => { "type" => "builds", "id" => build["id"] } } } }
+    })
+  elsif loc.dig("attributes", "whatsNew") != text
+    asc_http(:patch, "/v1/betaBuildLocalizations/#{loc['id']}", {
+      "data" => { "type" => "betaBuildLocalizations", "id" => loc["id"], "attributes" => { "whatsNew" => text } }
+    })
+  end
+
+  detail = asc_http(:get, "/v1/builds/#{build['id']}/buildBetaDetail")["data"]
+  ext = detail.dig("attributes", "externalBuildState")
+  UI.message("autoNotifyEnabled for build #{number}: #{detail.dig('attributes', 'autoNotifyEnabled').inspect}")
+  if %w[WAITING_FOR_BETA_REVIEW IN_BETA_REVIEW BETA_APPROVED READY_FOR_BETA_TESTING IN_BETA_TESTING].include?(ext)
+    UI.message("Build #{build_number} external state: #{ext}; nothing to submit")
+  else
+    asc_http(:post, "/v1/betaAppReviewSubmissions", {
+      "data" => { "type" => "betaAppReviewSubmissions",
+                  "relationships" => { "build" => { "data" => { "type" => "builds", "id" => build["id"] } } } }
+    })
+    UI.success("Submitted build #{build_number} to Beta App Review")
+  end
+
+  in_group = asc_http(:get, "/v1/betaGroups/#{group['id']}/builds?limit=200")["data"].any? { |b| b["id"] == build["id"] }
+  unless in_group
+    asc_http(:post, "/v1/betaGroups/#{group['id']}/relationships/builds", {
+      "data" => [{ "type" => "builds", "id" => build["id"] }]
+    })
+    UI.success("Added build #{build_number} to '#{name}'")
+  end
+  build
+end
+
+# Turn the public link off. Testers keep the build they have until it expires.
+def close_public_beta!(name: public_group_name)
+  app = asc_app!
+  group = find_public_group(app, name)
+  UI.user_error!("No external group '#{name}'") if group.nil?
+  if group.dig("attributes", "publicLinkEnabled") == false
+    UI.message("Public link on '#{name}' is already off")
+    return group
+  end
+  asc_http(:patch, "/v1/betaGroups/#{group['id']}", {
+    "data" => { "type" => "betaGroups", "id" => group["id"], "attributes" => { "publicLinkEnabled" => false } }
+  })
+  UI.success("Public link on '#{name}' is off")
+  group
+end
+
+# Reads a beta text file from the app repo. Fastlane runs from inside
+# fastlane/, so look in both places (the stage lane's lesson).
+def beta_file(rel)
+  path = ["beta/#{rel}", "fastlane/beta/#{rel}"].find { |p| File.exist?(p) }
+  path && File.read(path).strip
+end
+
 # Apple began requiring `socialMedia` and `socialMediaAgeRestricted` on the age
 # rating declaration in late Oct 2026. Until they are set, submission fails
 # with "not in valid state", reported against the version. Idempotent: patches
@@ -437,25 +649,40 @@ platform :ios do
     UI.success("Uploaded build #{build_number} to TestFlight (internal).")
   end
 
-  desc "Distribute an already-uploaded build to external testers."
+  desc "Send one uploaded build to the public external group. BUILD= (required) CHANGELOG= (What to Test, required)"
+  # Distributes only the build named: an upload that has not passed the Mac
+  # verify and the release review must never reach strangers because it
+  # happened to be newest. Raw ASC calls (distribute_public!), not pilot.
+  # Outward-facing: Beta App Review, then anyone with the link gets it.
   lane :public_beta do
-    UI.user_error!("Set IRK_CONTACT_PHONE (Apple requires a review contact phone)") if contact_phone.to_s.empty?
-    pilot(
-      api_key: api_key,
-      app_identifier: app_id,
-      distribute_external: true,
-      distribute_only: true,   # distribute what is already uploaded; do not rebuild
-      groups: (ENV["IRK_EXTERNAL_GROUPS"] || "Public Beta").split(","),
-      notify_external_testers: true,
-      changelog: ENV["CHANGELOG"] || "New build.",
-      beta_app_review_info: {
-        contact_first_name: contact_first,
-        contact_last_name: contact_last,
-        contact_email: contact_email,
-        contact_phone: contact_phone,
-        demo_account_required: false
-      }
+    distribute_public!(ENV["BUILD"], ENV["CHANGELOG"])
+  end
+
+  desc "Create or fix the external 'Public Beta' group and its public link. Prints the link."
+  # IRK_EXTERNAL_GROUPS (first name used; default "Public Beta") and
+  # IRK_PUBLIC_LINK_LIMIT (default 1000). Idempotent; never touches an
+  # internal group. Offline test: ruby test/public_beta_test.rb
+  lane :ensure_public_group do
+    ensure_public_group!
+  end
+
+  desc "Set the TestFlight test information and Beta App Review contact from fastlane/beta/."
+  # fastlane/beta/description.txt (required), fastlane/beta/review-note.txt
+  # (optional), IRK_BETA_FEEDBACK_EMAIL, IRK_BETA_PRIVACY_URL,
+  # IRK_BETA_MARKETING_URL (optional), IRK_CONTACT_*. Writes only what differs.
+  lane :beta_info do
+    set_beta_info!(
+      description: beta_file("description.txt"),
+      feedback_email: irk("BETA_FEEDBACK_EMAIL", required: false),
+      privacy_url: irk("BETA_PRIVACY_URL", required: false),
+      marketing_url: irk("BETA_MARKETING_URL", required: false),
+      review_note: beta_file("review-note.txt")
     )
+  end
+
+  desc "Turn the public link off. Testers keep their installed build until it expires."
+  lane :close_public_beta do
+    close_public_beta!
   end
 
   # -------------------------------------------------------------------------
@@ -1935,6 +2162,17 @@ platform :ios do
     end
     builds = app.get_builds(limit: 10).reject(&:expired)
     UI.message("  #{builds.count} unexpired build(s): #{builds.map(&:version).join(', ')}")
+    # External groups: link, cap, testers. Builds: expiry (90 days from upload).
+    asc_http(:get, "/v1/apps/#{app.id}/betaGroups?limit=200")["data"].each do |g|
+      a = g["attributes"]
+      next if a["isInternalGroup"]
+      testers = asc_http(:get, "/v1/betaGroups/#{g['id']}/betaTesters?limit=1").dig("meta", "paging", "total")
+      UI.message("  EXTERNAL '#{a['name']}' link=#{a['publicLinkEnabled'] ? a['publicLink'] : 'off'} " \
+                 "cap=#{a['publicLinkLimitEnabled'] ? a['publicLinkLimit'] : 'none'} testers=#{testers}")
+    end
+    asc_http(:get, "/v1/builds?filter[app]=#{app.id}&filter[expired]=false&sort=-uploadedDate&limit=10")["data"].each do |b|
+      UI.message("  build #{b.dig('attributes', 'version')} expires #{b.dig('attributes', 'expirationDate')}")
+    end
   end
 
   desc "Create the internal TestFlight group and add a tester. TESTER_EMAIL= overrides IRK_CONTACT_EMAIL"

@@ -16,7 +16,7 @@ surfacing later as a confusing Apple error.
 |---|---|---|
 | `verify` | — | Proves the API key works. Lists the team's apps and prints the Team ID. The first thing to run when anything looks wrong. |
 | `release_status` | — | Version states, attached build, current review submission. |
-| `tf_state` | — | TestFlight groups, testers, unexpired builds. |
+| `tf_state` | — | TestFlight groups, testers, unexpired builds; each external group's public link, cap and tester count; each build's expiry date. |
 | `build_status` | — | Processing and TestFlight state of recent uploads. |
 | `asc_check` | `STRICT=1` to fail | Pre-submission guard: version state, both screenshot sets, Guideline 3.1.2 subscription metadata. |
 | `pull_metadata` | — | Pulls the live listing into `fastlane/metadata/`. Writes locally, changes nothing at Apple. |
@@ -35,7 +35,10 @@ surfacing later as a confusing Apple error.
 | Lane | Args | Does |
 |---|---|---|
 | `beta_internal` | `CHANGELOG=` | Builds, signs, uploads to TestFlight internal testers. No Beta App Review, no 24-hour wait — this is the fast path to getting it on their phone. |
-| `public_beta` | `CHANGELOG=` | Distributes an already-uploaded build to **external** testers. Goes through Beta App Review. **Outward-facing: confirm first.** |
+| `ensure_public_group` | `IRK_EXTERNAL_GROUPS` (default `Public Beta`), `IRK_PUBLIC_LINK_LIMIT` (default 1000) | Creates the external group if missing, turns on its public link with the cap and feedback, patches only what differs, prints the link. Never touches an internal group. If Apple refuses the link before a build is approved, it says so; run it again after Beta App Review. Offline test: `ruby test/public_beta_test.rb`. **Outward-facing: confirm first.** |
+| `beta_info` | `fastlane/beta/description.txt`, optional `fastlane/beta/review-note.txt`, `IRK_BETA_FEEDBACK_EMAIL`, `IRK_BETA_PRIVACY_URL`, optional `IRK_BETA_MARKETING_URL`, `IRK_CONTACT_*` | Sets the en-US TestFlight test information and the Beta App Review contact and note. Writes only what differs; never blanks a field. |
+| `public_beta` | `BUILD=` (required), `CHANGELOG=` (required, What to Test) | Sends the one build named to the external group: What to Test, add to group, submit to Beta App Review. Never "the latest". Idempotent. **Outward-facing: confirm first.** |
+| `close_public_beta` | — | Turns the public link off. Testers keep their installed build until it expires (90 days from upload). |
 
 `beta_internal` regenerates the xcodegen project first if `IRK_USES_XCODEGEN` is
 set, and exports with manual signing when `IRK_EXPORT_PROFILE` names a profile.
