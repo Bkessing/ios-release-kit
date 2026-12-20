@@ -141,6 +141,42 @@ The lane reads each PNG's real dimensions and refuses the whole upload if any
 file is the wrong size, so a mistake here fails immediately and loudly rather
 than half-updating one set.
 
+### iPhone Duo sets (optional now, required from April 2027)
+
+An app that uploads iPhone Duo screenshots gets the "Made for iPhone Duo"
+badge on its product page. From April 2027 Apple requires them. Two more
+sets, each taking a portrait or a landscape canvas:
+
+| Set | Portrait | Landscape |
+|---|---|---|
+| Duo inner screen (open) | **2007x2853** | **2853x2007** |
+| Duo outer screen (closed) | **1398x2034** | **2034x1398** |
+
+They go in `duo-inner/` and `duo-outer/` beside `65/`, with their own files
+(3 to 5 shots; the inner, open screen first). Frame them with
+`IRK_SHOT_SIZE=duo-inner` (or `duo-inner-wide`, `duo-outer`,
+`duo-outer-wide`) on `frame_shots`; a wide canvas puts the headline beside
+the shot.
+
+Three rules the upload enforces:
+
+1. **Only with the build that fills the Duo screen.** The app must be pinned
+   to Xcode 27.1 or later (a one-line `.xcode-version` file, see the Xcode pin
+   in the README). An app built with an older Xcode shows black bars on the
+   inner screen, and the badge must not sit on it.
+2. **The set names come from Apple, not from us.** Run the dry run first:
+
+   ```bash
+   fastlane duo_shots_check                       # what Apple's API offers; uploads nothing
+   IRK_SHOTS_DIR=./shots fastlane duo_shots_check # plus what upload_shots would write
+   ```
+
+   Then set `IRK_DUO_INNER_TYPE` and `IRK_DUO_OUTER_TYPE` to the names it
+   lists. On 2026-12-20 Apple's published API spec (4.6.1) had no Duo type
+   yet; until it does, the dry run says so and the Duo sets go up by hand in
+   App Store Connect.
+3. **Every file is checked before anything is replaced**, Duo sets included.
+
 ---
 
 ## 5. Age rating and the App Privacy questionnaire
