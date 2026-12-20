@@ -136,7 +136,10 @@ surfacing later as a confusing Apple error.
 | Lane | Does |
 |---|---|
 | `beta_internal` | build, sign, upload to TestFlight internal. No Beta App Review, no 24h wait |
-| `public_beta` | distribute an already-uploaded build to external testers |
+| `public_beta` | send the build named in `BUILD=` to the public external group (Beta App Review) |
+| `ensure_public_group` | create the external group and its capped public link; prints the link |
+| `beta_info` | TestFlight test information and Beta App Review contact from `fastlane/beta/` |
+| `close_public_beta` | turn the public link off |
 
 **Version and submission**
 
