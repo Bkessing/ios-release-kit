@@ -109,6 +109,12 @@ a locale with no privacy policy URL, a required screenshot size missing, no
 build attached. A name and subtitle sharing a word is a warning. With `DRY=1`
 (`submit_with_iaps`) the result is printed and the lane does not stop.
 
+The gate also stops, DRY or not, when it cannot tell that the check ran: output
+that is not JSON, a report with no findings, or a non-zero exit with no FAIL
+row ("the gate did not run cleanly"). A check the doctor skipped is printed as
+NOT CHECKED and counted in the success line. The gate line names the doctor
+clone's commit. Offline test: `ruby test/presubmit_verdict_test.rb`.
+
 | Env | Meaning |
 |---|---|
 | `APPSTORE_DOCTOR` | Full command, e.g. `appstore-doctor` |
@@ -118,7 +124,8 @@ build attached. A name and subtitle sharing a word is a warning. With `DRY=1`
 
 With neither set, `appstore-doctor` must be on PATH or the lane refuses to submit. On Brandon's Mac the
 doctor is a clone of Bkessing/appstore-doctor at `$HQ_MAC_HOME/repos/appstore-doctor`;
-the refusal names that path.
+the refusal names that path. Pull it first (`git pull --ff-only`): a stale
+clone passes quietly, it just lacks the newer checks.
 
 App folders: the default above is right for an app whose `fastlane/` sits in
 the app's own folder. Sneaker Drop Empire ships from `game/`, and its repo

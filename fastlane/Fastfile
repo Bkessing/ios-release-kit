@@ -289,36 +289,65 @@ def presubmit_check!(asc_app_id, with_iaps: false, dry: false)
     UI.user_error!(
       "appstore-doctor not found, so the pre-submit gate cannot run. Nothing was submitted.\n" \
       "On Brandon's Mac it lives at $HQ_MAC_HOME/repos/appstore-doctor (a clone of\n" \
-      "Bkessing/appstore-doctor at main, pulled before each run): set\n" \
+      "Bkessing/appstore-doctor at main; pull it first with git pull --ff-only): set\n" \
       "APPSTORE_DOCTOR_DIR=$HQ_MAC_HOME/repos/appstore-doctor (needs the `cryptography`\n" \
       "package). Elsewhere, clone it and set APPSTORE_DOCTOR_DIR, or put `appstore-doctor` on PATH.\n" \
       "SKIP_DOCTOR=1 bypasses the gate; say why wherever you report the submit."
     )
   end
-  require "json"
   require "open3"
+  require "shellwords"
   args = cmd + ["--app-id", asc_app_id.to_s, "--presubmit", "--json", "--no-color"]
   args << "--with-iaps" if with_iaps
   project_dir = doctor_project_dir
   args += ["--project", project_dir] if project_dir
   env = env.merge("ASC_KEY_ID" => ENV.fetch("ASC_KEY_ID"), "ASC_ISSUER_ID" => ENV.fetch("ASC_ISSUER_ID"),
                   "ASC_KEY_FILEPATH" => key_path)
-  UI.message("pre-submit gate: #{args.join(' ')}")
+  rev = doctor_revision
+  UI.message("pre-submit gate (appstore-doctor #{rev}): #{args.join(' ')}")
   out, err, status = Open3.capture3(env, *args)
+  presubmit_verdict!(out, err, status.exitstatus, dry: dry)
+end
+
+# The doctor clone's commit, so every submit log says which doctor judged it
+# (a stale clone is quiet: it just lacks the newer checks).
+def doctor_revision
+  dir = ENV["APPSTORE_DOCTOR_DIR"].to_s.strip
+  return "commit unknown" if dir.empty? || !ENV["APPSTORE_DOCTOR"].to_s.strip.empty?
+  rev = `git -C #{Shellwords.escape(File.expand_path(dir))} rev-parse --short HEAD 2>/dev/null`.strip
+  rev.empty? ? "commit unknown" : "at #{rev}"
+end
+
+# Judge the doctor's output. A gate that cannot tell whether the check ran
+# must stop: not JSON, an empty report, or a non-zero exit with no fail row
+# all stop the lane. A `skip` row is a check that did not look; it is shown
+# as NOT CHECKED and counted, never hidden.
+def presubmit_verdict!(out, err, exit_code, dry: false)
+  require "json"
+  raw = (err.to_s + out.to_s)[0, 1500]
   begin
-    report = JSON.parse(out)
+    report = JSON.parse(out.to_s)
   rescue JSON::ParserError
-    UI.user_error!("appstore-doctor did not return JSON (exit #{status.exitstatus}):\n#{(err.to_s + out.to_s)[0, 1500]}")
+    UI.user_error!("appstore-doctor did not return JSON (exit #{exit_code}):\n#{raw}")
   end
-  findings = report["findings"] || []
+  findings = report.is_a?(Hash) && report["findings"].is_a?(Array) ? report["findings"].select { |f| f.is_a?(Hash) } : []
   fails = findings.select { |f| f["status"] == "fail" }
+  if findings.empty? || (exit_code.to_i != 0 && fails.empty?)
+    why = findings.empty? ? "an empty report" : "exit #{exit_code} with no failing check"
+    UI.user_error!("pre-submit gate: the gate did not run cleanly (#{why}). Nothing was submitted.\n#{raw}")
+  end
   warns = findings.select { |f| f["status"] == "warn" }
+  skips = findings.select { |f| f["status"] == "skip" }
   warns.each do |f|
     UI.important("  WARN #{f['check']}: #{f['summary']}")
     f["detail"].to_s.each_line { |l| UI.important("         #{l.rstrip}") } unless f["detail"].to_s.empty?
   end
+  skips.each do |f|
+    UI.important("  NOT CHECKED #{f['check']}: #{f['summary']}")
+    f["detail"].to_s.each_line { |l| UI.important("         #{l.rstrip}") } unless f["detail"].to_s.empty?
+  end
   if fails.empty?
-    UI.success("pre-submit gate: no blocking issues (#{warns.count} warning(s))")
+    UI.success("pre-submit gate: no blocking issues (#{warns.count} warning(s), #{skips.count} not checked)")
     return
   end
   fails.each do |f|
