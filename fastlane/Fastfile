@@ -882,6 +882,8 @@ def shot_upload_plan(dir, names, root: "..", offered: nil)
   end
 
   duo = duo_shot_sizes.keys.select { |k| Dir.exist?(File.join(dir, "duo-#{k}")) }
+  duo, empty = duo.partition { |k| !Dir.glob(File.join(dir, "duo-#{k}", "*.png")).empty? }
+  empty.each { |k| UI.important("skipping duo-#{k}/: no PNGs in it") }
   unless duo.empty?
     pin = xcode_pin(root)
     unless pin && version_at_least?(pin, "27.1")
@@ -897,8 +899,14 @@ def shot_upload_plan(dir, names, root: "..", offered: nil)
       unless Array(avail).include?(type)
         UI.user_error!("#{key}=#{type} is not a screenshot type Apple's API shows. Run duo_shots_check for the list.")
       end
+      # A pre-Duo type here would empty and refill that set with Duo-sized files.
+      if known_display_types.include?(type)
+        UI.user_error!("#{key}=#{type} is a pre-Duo screenshot type. Use the Duo type duo_shots_check lists.")
+      end
+      if plan.any? { |t, _, _| t == type }
+        UI.user_error!("#{key}=#{type} is the same type as another set; the inner and outer sets need their own types.")
+      end
       files = Dir.glob(File.join(dir, "duo-#{k}", "*.png")).sort
-      UI.user_error!("duo-#{k}/ has no PNGs") if files.empty?
       UI.user_error!("duo-#{k}/ has #{files.length} PNGs; Apple takes at most 10") if files.length > 10
       plan << [type, files, duo_shot_sizes[k]]
     end
@@ -2121,6 +2129,7 @@ platform :ios do
       dir = [dir, File.join("..", dir)].find { |d| Dir.exist?(d) } || dir unless dir.start_with?("/")
       names = (ENV["IRK_SHOT_NAMES"] || "").split(",").map(&:strip).reject(&:empty?)
       names = Dir.glob(File.join(dir, "*.png")).sort.map { |f| File.basename(f) } if names.empty?
+      UI.user_error!("No screenshots found in #{dir}") if names.empty?
       shot_upload_plan(dir, names, offered: (spec[:types] + live).uniq).each do |type, files, _|
         UI.message("  would write #{type}: #{files.map { |f| File.basename(f) }.join(', ')}")
       end

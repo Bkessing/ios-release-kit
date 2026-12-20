@@ -124,9 +124,17 @@ def frame_wide(raw, out_path, size, bg, accent, headline, scale=1.0):
     radius = int(min(W, H) * 0.04)
     if has_text:
         col_x, col_w = int(W * 0.05), int(W * 0.32)
-        f = font(int(H * 0.07 * scale))
-        lines = wrap(draw, headline, f, col_w)
-        step = int(H * 0.085 * scale)
+        # Shrink the headline until every line fits the column and the block
+        # fits the height (a long word cannot wrap, so it must get smaller).
+        k = scale
+        while True:
+            f = font(max(8, int(H * 0.07 * k)))
+            lines = wrap(draw, headline, f, col_w)
+            step = int(H * 0.085 * k)
+            widest = max(draw.textlength(ln, font=f) for ln in lines)
+            if (widest <= col_w and step * len(lines) <= H * 0.8) or k < 0.2:
+                break
+            k *= 0.9
         y = (H - step * len(lines)) // 2
         for ln in lines:
             draw.text((col_x, y), ln, font=f, fill=(240, 236, 228))

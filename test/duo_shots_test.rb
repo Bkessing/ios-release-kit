@@ -202,6 +202,16 @@ class ShotPlanTest < Minitest::Test
     assert_match(/not a screenshot type Apple's API shows/, assert_raises(UserError) { plan }.message)
   end
 
+  def test_duo_type_cannot_be_a_pre_duo_type_or_shared
+    pin("27.1")
+    add_duo("inner", [[2007, 2853]])
+    add_duo("outer", [[1398, 2034]])
+    ENV["IRK_DUO_INNER_TYPE"] = "APP_IPHONE_67"
+    assert_match(/pre-Duo screenshot type/, assert_raises(UserError) { plan(offered: ["APP_IPHONE_67", OUTER]) }.message)
+    ENV["IRK_DUO_INNER_TYPE"] = OUTER
+    assert_match(/same type as another set/, assert_raises(UserError) { plan }.message)
+  end
+
   def test_not_a_png_stops
     pin("27.1")
     add_duo("inner", [[2007, 2853]])
@@ -209,9 +219,9 @@ class ShotPlanTest < Minitest::Test
     assert_match(/not a PNG/, assert_raises(UserError) { plan }.message)
   end
 
-  def test_empty_duo_folder_stops
-    pin("27.1")
+  def test_empty_duo_folder_is_skipped_even_unpinned
     FileUtils.mkdir_p(File.join(@shots, "duo-inner"))
-    assert_match(/no PNGs/, assert_raises(UserError) { plan }.message)
+    assert_equal %w[APP_IPHONE_67 APP_IPHONE_65], plan.map(&:first)
+    assert_match(/skipping duo-inner/, @k.ui.log.join)
   end
 end

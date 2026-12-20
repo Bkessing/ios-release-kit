@@ -81,6 +81,15 @@ class FrameShotsTest(unittest.TestCase):
                                "the shot sits right of the headline column")
             self.assertLess(im.getpixel((int(W * 0.02), H // 2))[1], 100, "left margin is background")
 
+    def test_wide_long_caption_still_frames(self):
+        (self.root / "captions.txt").write_text(
+            "02-open|Supercalifragilisticexpialidocious / " + " / ".join(["line"] * 14) + "\n")
+        out = self.root / "long"
+        r = self.run_script("duo-outer-wide", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with Image.open(out / "02-open.png") as im:
+            self.assertEqual(im.size, (2034, 1398))
+
     def test_wide_without_caption_centres_the_shot(self):
         (self.root / "captions.txt").write_text("")
         out = self.root / "nocap"
