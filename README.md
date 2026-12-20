@@ -228,7 +228,13 @@ until the video has finished processing, and locks it once the video is
 approved. `upload_preview` waits for processing, sets the still in the same
 run, reads it back and fails if it differs. It also checks the file against
 Apple's limits (886x1920, 15 to 30 s, 30 fps or less, H.264 up to High 4.0,
-stereo AAC, 500 MB) with `ffprobe` before any call to Apple.
+stereo AAC at 44.1 or 48 kHz, progressive, no rotation flag, 500 MB) with
+`ffprobe` before any call to Apple. If processing outlasts
+`IRK_PREVIEW_WAIT_MIN` (default 20; Apple allows up to a day), run the same
+command again with a longer wait and no `REPLACE`: it finds the upload by file
+name and checksum and only waits and sets the still. Like the screenshots, a
+page with both 6.7in and 6.5in sets may need the video on both
+(`IRK_PREVIEW_TYPE=IPHONE_65` for the second run).
 
 **The resubmit race.** Cancelling a submission does not free the version
 immediately — Apple takes time to move it out of the queue, and attaching during
