@@ -50,7 +50,7 @@ set, and exports with manual signing when `IRK_EXPORT_PROFILE` names a profile.
 | `new_version` | `VERSION=` `WHATS_NEW=` | Creates or reuses an editable version. |
 | `attach_build` | `BUILD=` | Attaches an uploaded build to the editable version. |
 | `set_release_type` | `RELEASE_TYPE=` | `AFTER_APPROVAL` (default), `MANUAL`, or `SCHEDULED`. |
-| `submit` | — | Submits for review via reviewSubmissions, after setting the age-rating `socialMedia` fields if missing (env `ASC_SOCIAL_MEDIA=true|false`, default false). **Outward-facing: confirm first.** |
+| `submit` | — | Runs the appstore-doctor pre-submit gate (below), then submits for review via reviewSubmissions, after setting the age-rating `socialMedia` fields if missing (env `ASC_SOCIAL_MEDIA=true|false`, default false; the gate fails first if they are unanswered, so the default is never applied silently). **Outward-facing: confirm first.** |
 | `resubmit` | `BUILD=` | Cancels a stuck submission and reattaches. Retries, because cancelling does not free the version immediately. |
 
 ## Metadata and assets
@@ -101,3 +101,37 @@ These are guards, not bugs. When one fires, the message is the answer.
 - `stage` refuses without `IRK_CONTACT_PHONE`. Apple requires a review contact
   phone number and there is no sensible default.
 - Any missing `IRK_*` variable fails with the exact line to add to the Fastfile.
+
+## Pre-submit gate
+
+`submit`, `submit_with_iaps` and `resubmit_rejected` run
+`appstore-doctor --presubmit` before anything is submitted, and stop on a FAIL
+with every fix listed at once: a first-of-its-kind product left out of the
+submission, an agreement or contract error, an unanswered age-rating question,
+a locale with no privacy policy URL, a required screenshot size missing, no
+build attached. A name and subtitle sharing a word is a warning. With `DRY=1`
+(`submit_with_iaps`) the result is printed and the lane does not stop.
+
+The gate also stops, DRY or not, when it cannot tell that the check ran: output
+that is not JSON, a report with no findings, or a non-zero exit with no FAIL
+row ("the gate did not run cleanly"). A check the doctor skipped is printed as
+NOT CHECKED and counted in the success line. The gate line names the doctor
+clone's commit. Offline test: `ruby test/presubmit_verdict_test.rb`.
+
+| Env | Meaning |
+|---|---|
+| `APPSTORE_DOCTOR` | Full command, e.g. `appstore-doctor` |
+| `APPSTORE_DOCTOR_DIR` | A clone of Bkessing/appstore-doctor (run with `python3 -m`, needs `cryptography`) |
+| `APPSTORE_DOCTOR_PROJECT` | The app folder the gate reads for the privacy manifest against the events the code sends. Default: the folder above `fastlane/`. `none` leaves that line out |
+| `SKIP_DOCTOR=1` | Skip the gate. For a doctor bug blocking a good submit only; report that it was skipped |
+
+With neither set, `appstore-doctor` must be on PATH or the lane refuses to submit. On Brandon's Mac the
+doctor is a clone of Bkessing/appstore-doctor at `$HQ_MAC_HOME/repos/appstore-doctor`;
+the refusal names that path. Pull it first (`git pull --ff-only`): a stale
+clone passes quietly, it just lacks the newer checks.
+
+App folders: the default above is right for an app whose `fastlane/` sits in
+the app's own folder. Sneaker Drop Empire ships from `game/`, and its repo
+root holds a leftover second source tree with its own `fastlane/`: run the
+lanes from `game/fastlane`, or set `APPSTORE_DOCTOR_PROJECT=<repo>/game`, so the
+privacy check reads the shipped app and not the leftover.
