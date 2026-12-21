@@ -198,7 +198,9 @@ end
 #
 # With an embedded extension (IRK_EXTRA_PROFILES) the scheme shows several
 # targets, in build order, so the extension may come first. Every non-empty
-# specifier must be one of the names the export will use.
+# specifier must be one of the names the export will use. (Before hq #949
+# only the first target's was read; a later target naming another profile
+# now stops here too, which is the export's own rule.)
 def preflight_profile_match!
   profile = export_profile
   return if profile.to_s.strip.empty? || ENV["IRK_SKIP_PROFILE_CHECK"]
@@ -209,7 +211,7 @@ def preflight_profile_match!
   return if stray.empty?
   UI.user_error!(<<~MSG)
     Profile mismatch, caught before the archive instead of after it:
-      project Release PROVISIONING_PROFILE_SPECIFIER = #{stray.join(', ')}
+      project Release profiles the export will not use = #{stray.join(', ')}
       IRK_EXPORT_PROFILE                             = #{profile}
       IRK_EXTRA_PROFILES                             = #{extra_profiles.values.join(', ')}
     The archive will sign with the first and the export with the second, and
