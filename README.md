@@ -106,6 +106,9 @@ your own Fastfile and coexists fine.
 | `IRK_APP_NAME` | no | display name, defaults to the scheme |
 | `IRK_EXPORT_PROFILE` | no | provisioning profile name — see manual signing below |
 | `IRK_SHOTS_DIR` | for `upload_shots` | screenshots directory |
+| `IRK_DUO_INNER_TYPE`, `IRK_DUO_OUTER_TYPE` | for Duo sets | the display types `duo_shots_check` lists |
+| `IRK_SHOT_SIZE` | for `frame_shots` | `WxH` or a preset: `duo-inner`, `duo-inner-wide`, `duo-outer`, `duo-outer-wide` |
+| `IRK_ASC_SPEC` | optional | a local copy of Apple's API spec (json or zip) for `duo_shots_check` |
 | `IRK_PREVIEW`, `IRK_POSTER` | for `upload_preview` | preview file (.mp4) and still frame in seconds |
 | `IRK_CONTACT_*` | for `public_beta` | review contact first/last/email/phone |
 
@@ -120,6 +123,12 @@ with `AuthKey_<KEY_ID>.p8` in `~/.appstoreconnect/private_keys/`.
 
 Missing config fails immediately with the exact line to add, rather than
 surfacing later as a confusing Apple error.
+
+**Which Xcode.** A one-line `.xcode-version` file at the app's repo root
+(`27.1`) makes `beta_internal` build with `/Applications/Xcode-27.1.app`
+instead of the Mac's default Xcode, and it stops with a plain message if that
+copy is not installed. No file: the Mac's default Xcode, as before. Deleting
+the file moves the app back.
 
 ## Lanes
 
@@ -157,7 +166,8 @@ surfacing later as a confusing Apple error.
 
 | Lane | Does |
 |---|---|
-| `upload_shots` | replace **both** iPhone screenshot sets, with size validation. Uploads in file-name order |
+| `upload_shots` | replace **both** iPhone screenshot sets (plus the iPhone Duo sets when `duo-inner/` or `duo-outer/` exist), with size validation. Uploads in file-name order |
+| `duo_shots_check` | dry run: the screenshot types Apple's API offers, the sets on the app, and what `upload_shots` would write. Uploads nothing |
 | `check_preview` | check a preview file against Apple's limits (ffprobe), no Apple calls |
 | `upload_preview` | put one app preview on the editable version and set its still frame. `DRY=1`, `REPLACE=1` |
 | `remove_preview` | take the preview(s) off the editable version (the undo). `DRY=1` |
