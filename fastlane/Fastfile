@@ -158,8 +158,26 @@ def export_options
     signingStyle: "manual",
     teamID: team_id,
     signingCertificate: "Apple Distribution",
-    provisioningProfiles: { app_id => profile }
+    provisioningProfiles: { app_id => profile }.merge(extra_profiles)
   }
+end
+
+# Targets embedded in the app that sign with a profile of their own: a widget
+# extension, a share extension. Manual export must name a profile for EVERY
+# signed bundle in the archive, or it fails with "No profiles for
+# '<extension id>' were found", the same costume as the app's own case.
+#   ENV["IRK_EXTRA_PROFILES"] ||= "com.acme.app.widgets=Acme Widgets App Store"
+# Several are separated by ";". Used only when IRK_EXPORT_PROFILE is set.
+# First used by the dream journal (hq #949 G1), the first app with a widget.
+def extra_profiles
+  irk("EXTRA_PROFILES", required: false).to_s.split(";").map(&:strip).reject(&:empty?).to_h do |pair|
+    bundle, name = pair.split("=", 2).map { |part| part.to_s.strip }
+    if bundle.to_s.empty? || name.to_s.empty?
+      UI.user_error!("IRK_EXTRA_PROFILES entry #{pair.inspect} must be <bundle id>=<profile name>")
+    end
+    UI.user_error!("IRK_EXTRA_PROFILES names the app itself (#{bundle}); that is IRK_EXPORT_PROFILE") if bundle == app_id
+    [bundle, name]
+  end
 end
 
 # The archive/export profile-mismatch preflight.
@@ -177,23 +195,35 @@ end
 # Release profile: an empty specifier means automatic archive signing, which
 # is the kit's normal flow and exactly what IRK_EXPORT_PROFILE exists for.
 # IRK_SKIP_PROFILE_CHECK=1 overrides, for the setup this heuristic misreads.
+#
+# With an embedded extension (IRK_EXTRA_PROFILES) the scheme shows several
+# targets, in build order, so the extension may come first. Every non-empty
+# specifier must be one of the names the export will use.
 def preflight_profile_match!
   profile = export_profile
   return if profile.to_s.strip.empty? || ENV["IRK_SKIP_PROFILE_CHECK"]
   raw = sh("cd .. && xcodebuild -project #{project} -scheme #{scheme} " \
            "-configuration Release -showBuildSettings 2>/dev/null " \
-           "| grep -m1 'PROVISIONING_PROFILE_SPECIFIER' || true", log: false)
-  spec = raw.to_s.split("=", 2).last.to_s.strip
-  return if spec.empty? || spec == profile
+           "| grep 'PROVISIONING_PROFILE_SPECIFIER' || true", log: false)
+  stray = profile_mismatches(raw, [profile] + extra_profiles.values)
+  return if stray.empty?
   UI.user_error!(<<~MSG)
     Profile mismatch, caught before the archive instead of after it:
-      project Release PROVISIONING_PROFILE_SPECIFIER = #{spec}
+      project Release PROVISIONING_PROFILE_SPECIFIER = #{stray.join(', ')}
       IRK_EXPORT_PROFILE                             = #{profile}
+      IRK_EXTRA_PROFILES                             = #{extra_profiles.values.join(', ')}
     The archive will sign with the first and the export with the second, and
     the build will fail with a misleading "No Accounts" error. Point both at
     the same profile (usually: update IRK_EXPORT_PROFILE in your Fastfile).
     Set IRK_SKIP_PROFILE_CHECK=1 to bypass if this setup is intentional.
   MSG
+end
+
+# The specifiers in `showBuildSettings` output that the export will not use.
+# Empty specifiers (automatic signing, test targets) never count.
+def profile_mismatches(raw, known)
+  raw.to_s.lines.map { |l| l.split("=", 2)[1].to_s.strip }
+     .reject(&:empty?).uniq.reject { |spec| known.include?(spec) }
 end
 
 def timestamp_build

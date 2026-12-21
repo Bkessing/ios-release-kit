@@ -105,6 +105,7 @@ your own Fastfile and coexists fine.
 | `IRK_TEAM_ID` | yes | Apple team id |
 | `IRK_APP_NAME` | no | display name, defaults to the scheme |
 | `IRK_EXPORT_PROFILE` | no | provisioning profile name — see manual signing below |
+| `IRK_EXTRA_PROFILES` | with an extension | `<bundle id>=<profile name>` per embedded extension (a widget), `;` between them |
 | `IRK_SHOTS_DIR` | for `upload_shots` | screenshots directory |
 | `IRK_DUO_INNER_TYPE`, `IRK_DUO_OUTER_TYPE` | for Duo sets | the display types `duo_shots_check` lists |
 | `IRK_SHOT_SIZE` | for `frame_shots` | `WxH` or a preset: `duo-inner`, `duo-inner-wide`, `duo-outer`, `duo-outer-wide` |
@@ -220,6 +221,14 @@ and fails with both values printed, because the natural drift (a re-cut
 profile gets a new date-stamped name and only one of the two places is
 updated) otherwise surfaces minutes later wearing the same misleading "No
 Accounts" costume. `IRK_SKIP_PROFILE_CHECK=1` bypasses.
+
+**An extension needs its own profile at export.** Manual export names a
+profile for every signed bundle in the archive. With a widget extension and
+only the app's profile named, export fails with `No profiles for
+'<extension id>' were found`. Give each extension Release manual signing in
+its own target, like the app, and list it in `IRK_EXTRA_PROFILES`
+(`com.acme.app.widgets=Acme Widgets App Store`); the profile check then
+accepts each named profile, in any build order.
 
 **Analytics do not accrue until you ask.** Apple generates App Store analytics
 only for apps that have an `analyticsReportRequest`. Without one there are no
