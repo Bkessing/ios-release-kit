@@ -1,0 +1,35 @@
+name: tests
+
+# Offline tests for the Fastfile helpers (test/*_test.rb). They need no
+# fastlane and no network: each lifts its methods out of the Fastfile and runs
+# them against a fake App Store Connect. Also a syntax check of the Fastfile,
+# which every app imports from main.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ruby version
+        run: ruby -v
+      - name: Fastfile syntax
+        run: ruby -c fastlane/Fastfile
+      - name: Offline tests
+        run: |
+          set -e
+          found=0
+          for t in test/*_test.rb; do
+            [ -e "$t" ] || continue
+            found=1
+            echo "== $t"
+            ruby "$t"
+          done
+          [ "$found" = 1 ] || { echo "no test files found"; exit 1; }
