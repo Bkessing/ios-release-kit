@@ -17,6 +17,7 @@
 # Every lane here was extracted from three shipped apps. The comments explaining
 # WHY a lane is shaped the way it is are the point — each one encodes a specific
 # failure that cost real days.
+require "tmpdir"
 
 opt_out_usage
 default_platform(:ios)
@@ -1165,7 +1166,7 @@ platform :ios do
   # A missing one reports as "exportArchive No Accounts", which reads like an
   # Xcode sign-in problem and sends you looking in the wrong place entirely.
   lane :signing_cert do
-    cert(api_key: api_key, development: false, output_path: "/tmp/#{scheme}-certs")
+    cert(api_key: api_key, development: false, output_path: File.join(Dir.tmpdir, "#{scheme}-certs"))
     UI.success("Distribution certificate ready.")
   end
 
@@ -1189,10 +1190,12 @@ platform :ios do
       configuration: "Release",
       destination: "generic/platform=iOS",
       export_method: "app-store",
-      output_directory: "/tmp/#{scheme.downcase}-fastlane",
-      # Outside any iCloud-synced directory: codesign chokes on the extended
-      # attributes iCloud adds to files under ~/Documents.
-      derived_data_path: "/tmp/#{scheme.downcase}-dd-release",
+      # Dir.tmpdir is $TMPDIR when set: on the hq Mac runners each lane has
+      # its own, so two runners never share these folders (hq #970). Outside
+      # any iCloud-synced directory either way: codesign chokes on the
+      # extended attributes iCloud adds to files under ~/Documents.
+      output_directory: File.join(Dir.tmpdir, "#{scheme.downcase}-fastlane"),
+      derived_data_path: File.join(Dir.tmpdir, "#{scheme.downcase}-dd-release"),
       xcargs: "#{signing_xcargs} CURRENT_PROJECT_VERSION=#{build_number}",
       export_xcargs: signing_xcargs,
       export_options: export_options

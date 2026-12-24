@@ -257,7 +257,7 @@ immediately — Apple takes time to move it out of the queue, and attaching duri
 that window fails. `resubmit` retries rather than assuming.
 
 **DerivedData outside `~/Documents`.** codesign chokes on the extended
-attributes iCloud adds to synced files, so builds go to `/tmp`.
+attributes iCloud adds to synced files, so builds go to `$TMPDIR` (`/tmp` when unset; each hq Mac lane sets its own).
 
 **Approved and selling nowhere.** An app can sit at `READY_FOR_SALE`, fully
 approved, and be purchasable in zero storefronts because the availability record
