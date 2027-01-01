@@ -156,7 +156,7 @@ the file moves the app back.
 
 | Lane | Does |
 |---|---|
-| `new_version` | create or reuse an editable version, set What's New |
+| `new_version` | create or reuse an editable version, set What's New (and the 2027 age answers from `ASC_SHARED_LOCATION`, `ASC_DATING_AND_RELATIONSHIPS`) |
 | `attach_build` | attach an uploaded build to it |
 | `set_release_type` | `AFTER_APPROVAL`, `MANUAL` or `SCHEDULED` |
 | `submit` | submit for review (sets required age-rating socialMedia fields; `ASC_SOCIAL_MEDIA`) |

@@ -47,7 +47,7 @@ set, and exports with manual signing when `IRK_EXPORT_PROFILE` names a profile.
 
 | Lane | Args | Does |
 |---|---|---|
-| `new_version` | `VERSION=` `WHATS_NEW=` | Creates or reuses an editable version. |
+| `new_version` | `VERSION=` `WHATS_NEW=` `ASC_SHARED_LOCATION=` `ASC_DATING_AND_RELATIONSHIPS=` | Creates or reuses an editable version. With the two age env vars (`true`/`false`, the app's approved answer) it fills Apple's 2027 age questions if empty; Apple only allows that edit while a version is in preparation. `submit` and `submit_with_iaps` do the same before the gate. No env: left empty, and the gate stops the submit from 2027-01-12. |
 | `attach_build` | `BUILD=` | Attaches an uploaded build to the editable version. |
 | `set_release_type` | `RELEASE_TYPE=` | `AFTER_APPROVAL` (default), `MANUAL`, or `SCHEDULED`. |
 | `submit` | — | Runs the appstore-doctor pre-submit gate (below), then submits for review via reviewSubmissions, after setting the age-rating `socialMedia` fields if missing (env `ASC_SOCIAL_MEDIA=true|false`, default false; the gate fails first if they are unanswered, so the default is never applied silently). **Outward-facing: confirm first.** |
