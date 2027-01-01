@@ -688,6 +688,54 @@ def ensure_age_rating_fields(app_id_value)
   UI.success("age rating: set #{missing.map { |k, v| "#{k}=#{v}" }.join(', ')}")
 end
 
+# Apple's two 2027 age-rating questions (Shared Location, Dating and
+# Relationships) arrived as null fields and block submits from 2027-01-12.
+# Apple only lets the declaration be edited on an appInfo that is not live, and
+# that exists only while a version is being prepared: a PATCH on the live one
+# is a 409 ("This age rating declaration is not editable", hq #883, 01-01). So
+# new_version and both submit lanes fill them in once the editable appInfo
+# exists. The answer comes only from the caller (ASC_SHARED_LOCATION and
+# ASC_DATING_AND_RELATIONSHIPS = true|false, Brandon's approved answer for the
+# app); with no env the fields are left alone so the pre-submit gate still
+# stops an unanswered app. Patches only null fields; never overwrites.
+AGE_2027_ENV = { "sharedLocation" => "ASC_SHARED_LOCATION",
+                 "datingAndRelationships" => "ASC_DATING_AND_RELATIONSHIPS" }.freeze
+
+def age_2027_answers(env = ENV)
+  AGE_2027_ENV.each_with_object({}) do |(field, var), out|
+    raw = env[var].to_s.strip.downcase
+    next if raw.empty?
+    UI.user_error!("#{var} must be true or false, got #{env[var].inspect}") unless %w[true false].include?(raw)
+    out[field] = raw == "true"
+  end
+end
+
+def ensure_age_2027_fields(app_id_value, env = ENV)
+  want = age_2027_answers(env)
+  if want.empty?
+    UI.message("age rating 2027: no ASC_SHARED_LOCATION / ASC_DATING_AND_RELATIONSHIPS given; left as is")
+    return
+  end
+  live_states = %w[READY_FOR_DISTRIBUTION READY_FOR_SALE]
+  info = asc_http(:get, "/v1/apps/#{app_id_value}/appInfos?limit=10")["data"]
+           .find { |i| !live_states.include?(i.dig("attributes", "appStoreState") || i.dig("attributes", "state")) }
+  if info.nil?
+    UI.important("age rating 2027: no editable appInfo (no version in preparation); Apple refuses edits on the live one")
+    return
+  end
+  decl = asc_http(:get, "/v1/appInfos/#{info['id']}/ageRatingDeclaration")["data"]
+  attrs = decl["attributes"] || {}
+  missing = want.select { |k, _| attrs.key?(k) && attrs[k].nil? }
+  if missing.empty?
+    UI.message("age rating 2027: already answered (#{want.keys.map { |k| "#{k}=#{attrs[k].inspect}" }.join(', ')})")
+    return
+  end
+  asc_http(:patch, "/v1/ageRatingDeclarations/#{decl['id']}", {
+    "data" => { "type" => "ageRatingDeclarations", "id" => decl["id"], "attributes" => missing }
+  })
+  UI.success("age rating 2027: set #{missing.map { |k, v| "#{k}=#{v}" }.join(', ')}")
+end
+
 # ---------------------------------------------------------------------------
 # App previews (hq #631)
 # ---------------------------------------------------------------------------
@@ -1268,6 +1316,7 @@ platform :ios do
     else
       UI.important("Editable version already exists: #{v.version_string} (#{v.app_store_state}) — reusing")
     end
+    ensure_age_2027_fields(app.id)
 
     # Apple copies the description and keywords into a new version but NOT the
     # promotional text, and nothing anywhere reports the loss: the field is
@@ -1388,6 +1437,7 @@ platform :ios do
     app = Spaceship::ConnectAPI::App.find(app_id)
     # Gate first: an unanswered age-rating question must stop the submit, not
     # be filled in by ensure_age_rating_fields' defaults.
+    ensure_age_2027_fields(app.id)
     presubmit_check!(app.id)
     ensure_age_rating_fields(app.id)
 
@@ -1715,6 +1765,7 @@ platform :ios do
     skip.each { |i| UI.important("skipping #{i.dig('attributes', 'productId')} — MISSING_METADATA would sink the version with it") }
     iaps -= skip
 
+    ensure_age_2027_fields(app.id) unless dry
     presubmit_check!(app.id, with_iaps: true, dry: dry)
 
     if dry
